@@ -1134,9 +1134,17 @@ pub fn try_run_mcp_browser(args: &[String]) -> Option<i32> {
         return None;
     }
     let availability_probe = args.get(3).map(String::as_str) == Some("available");
+    let inert_when_unmanaged = !availability_probe
+        && args
+            .iter()
+            .skip(3)
+            .any(|arg| arg == "--inert-when-unmanaged");
     let session_id = match std::env::var("LUNA_MUX_SESSION_ID") {
         Ok(value) if !value.trim().is_empty() => value,
         _ => {
+            if inert_when_unmanaged {
+                return Some(crate::luna_mcp_proxy::run_inert_mcp_stdio("agent-browser"));
+            }
             if !availability_probe {
                 eprintln!(
                     "Luna Mux Browser MCP 需要在 Luna Mux 终端中启动，并继承 LUNA_MUX_SESSION_ID。\n"
@@ -1187,6 +1195,9 @@ pub fn try_run_mcp_browser(args: &[String]) -> Option<i32> {
         .map(|runtime| runtime.cdp_port)
         .or(reserved_port);
     let Some(cdp_port) = cdp_port else {
+        if inert_when_unmanaged {
+            return Some(crate::luna_mcp_proxy::run_inert_mcp_stdio("agent-browser"));
+        }
         if !availability_probe {
             eprintln!("当前终端没有 Luna Mux Browser CDP 端点。请在 Luna Mux 中重新启动此终端。\n");
         }
@@ -1195,6 +1206,9 @@ pub fn try_run_mcp_browser(args: &[String]) -> Option<i32> {
     let agent_browser = match resolve_agent_browser_binary() {
         Ok(path) => path,
         Err(error) => {
+            if inert_when_unmanaged {
+                return Some(crate::luna_mcp_proxy::run_inert_mcp_stdio("agent-browser"));
+            }
             if !availability_probe {
                 eprintln!("Luna Mux 无法启动 Browser MCP：{error}");
             }

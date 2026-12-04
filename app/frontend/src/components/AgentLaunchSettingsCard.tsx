@@ -38,7 +38,8 @@ export function AgentLaunchSettingsCard(): React.JSX.Element {
     <header className="browser-page-heading"><h3>{t('app.agentLaunchTitle')}</h3><p>{t('app.agentLaunchYoloHelp')}</p></header>
     <div className="browser-tools-list">{([
       ['codexYolo', 'Codex', 'app.agentLaunchCodexHelp'],
-      ['claudeCodeYolo', 'Claude Code', 'app.agentLaunchClaudeHelp']
+      ['claudeCodeYolo', 'Claude Code', 'app.agentLaunchClaudeHelp'],
+      ['agyYolo', 'Antigravity CLI', 'app.agentLaunchAgyHelp']
     ] as const).map(([key, name, help]) => <div className="browser-tool-row" key={key}>
       <span className="browser-tool-copy">
         <strong>{name}</strong>

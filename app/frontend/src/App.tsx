@@ -145,6 +145,7 @@ function agentAdapterLabel(adapterId: string): string {
   if (adapterId === 'codex') return 'Codex'
   if (adapterId === 'claude-code') return 'Claude Code'
   if (adapterId === 'grok-build') return 'Grok Build'
+  if (adapterId === 'agy') return 'Antigravity CLI'
   return adapterId
 }
 
@@ -2618,6 +2619,7 @@ function agentTypeLabel(adapter: string): string {
   if (adapter === 'claude-code') return 'Claude Code'
   if (adapter === 'codex') return 'Codex'
   if (adapter === 'grok-build') return 'Grok Build'
+  if (adapter === 'agy') return 'Antigravity CLI'
   return adapter || 'Agent'
 }
 

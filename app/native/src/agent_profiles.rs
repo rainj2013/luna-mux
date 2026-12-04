@@ -7,6 +7,7 @@ pub const AGENT_LAUNCH_SETTINGS_KEY: &str = "agentLaunchSettings";
 pub struct AgentLaunchSettings {
     pub codex_yolo: bool,
     pub claude_code_yolo: bool,
+    pub agy_yolo: bool,
 }
 
 impl AgentLaunchSettings {
@@ -14,6 +15,7 @@ impl AgentLaunchSettings {
         match adapter {
             "codex" if self.codex_yolo => Some("--yolo"),
             "claude-code" if self.claude_code_yolo => Some("--dangerously-skip-permissions"),
+            "agy" if self.agy_yolo => Some("--dangerously-skip-permissions"),
             _ => None,
         }
     }
@@ -30,7 +32,7 @@ impl AgentLaunchSettings {
     pub fn write_launch_defaults(&self) -> Result<(), String> {
         let id = format!("launch-defaults-{}", std::process::id());
         crate::runtime_env::write_runtime_owner(&id)?;
-        let contents = ["codex", "claude-code"]
+        let contents = ["codex", "claude-code", "agy"]
             .into_iter()
             .filter(|adapter| self.flag(adapter).is_some())
             .map(|adapter| format!("{adapter}\n"))
@@ -107,6 +109,19 @@ fn excluded_launch_arguments(adapter: &str) -> &'static [&'static str] {
             "--settings",
             "--settings=*",
         ],
+        "agy" => &[
+            "--help",
+            "-h",
+            "--version",
+            "-v",
+            "-V",
+            "--dangerously-skip-permissions",
+            "--mode",
+            "--mode=*",
+            "--sandbox",
+            "--settings",
+            "--settings=*",
+        ],
         _ => &[],
     }
 }
@@ -170,6 +185,23 @@ fn utility_commands(adapter: &str) -> &'static [&'static str] {
             "kill",
             "ultrareview",
         ],
+        "agy" => &[
+            "acp",
+            "agent",
+            "agents",
+            "changelog",
+            "conversations",
+            "help",
+            "install",
+            "mcp",
+            "mic-serve",
+            "models",
+            "plugin",
+            "plugins",
+            "remote-control",
+            "update",
+            "usage",
+        ],
         _ => &[],
     }
 }
@@ -213,6 +245,26 @@ fn valued_launch_options(adapter: &str) -> &'static [&'static str] {
             "--effort",
             "--debug-file",
         ],
+        "agy" => &[
+            "--add-dir",
+            "--agent",
+            "--conversation",
+            "-r",
+            "--resume",
+            "--effort",
+            "--input-format",
+            "--json-schema",
+            "--log-file",
+            "--model",
+            "--output-format",
+            "--print-timeout",
+            "--project",
+            "--prompt",
+            "--print",
+            "-p",
+            "--prompt-interactive",
+            "-i",
+        ],
         _ => &[],
     }
 }
@@ -230,6 +282,14 @@ fn flag_launch_options(adapter: &str) -> &'static [&'static str] {
             "--ide",
             "--strict-mcp-config",
             "--no-session-persistence",
+        ],
+        "agy" => &[
+            "-c",
+            "--continue",
+            "--disable-slash-commands",
+            "--new-project",
+            "--remote-agent",
+            "--remote-control",
         ],
         _ => &[],
     }
@@ -259,7 +319,7 @@ fn inline_launch_options(adapter: &str) -> Vec<String> {
 pub fn posix_launch_defaults(adapter: &str, enabled: &str) -> String {
     let flag = match adapter {
         "codex" => "--yolo",
-        "claude-code" => "--dangerously-skip-permissions",
+        "claude-code" | "agy" => "--dangerously-skip-permissions",
         _ => return String::new(),
     };
     let patterns = excluded_launch_arguments(adapter).join("|");
@@ -320,7 +380,7 @@ pub fn powershell_launch_defaults(adapter: &str) -> String {
 fn powershell_launch_defaults_at(adapter: &str, settings_path: &std::path::Path) -> String {
     let flag = match adapter {
         "codex" => "--yolo",
-        "claude-code" => "--dangerously-skip-permissions",
+        "claude-code" | "agy" => "--dangerously-skip-permissions",
         _ => return String::new(),
     };
     let path = crate::shell_quoting::powershell_quote(&settings_path.to_string_lossy());
@@ -379,6 +439,7 @@ pub const DEFAULT_CODEX_PROFILE_ID: &str = "codex.default";
 pub const DEFAULT_CLAUDE_CODE_PROFILE_ID: &str = "claude-code.default";
 pub const DEFAULT_GROK_BUILD_PROFILE_ID: &str = "grok-build.default";
 pub const DEFAULT_DSH_TUI_PROFILE_ID: &str = "dsh-tui.default";
+pub const DEFAULT_AGY_PROFILE_ID: &str = "agy.default";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -479,6 +540,20 @@ mod tests {
                 (vec!["--yolo"], false),
                 (vec!["login"], false),
             ]
+        } else if adapter == "agy" {
+            vec![
+                (vec!["--resume", "conv-1"], true),
+                (vec!["--continue"], true),
+                (vec!["--mode", "plan"], false),
+                (vec!["--mode=auto"], false),
+                (vec!["--sandbox"], false),
+                (vec!["--settings", "{}"], false),
+                (vec!["--dangerously-skip-permissions"], false),
+                (vec!["plugin", "list"], false),
+                (vec!["conversations", "list"], false),
+                (vec!["acp"], false),
+                (vec!["--model", "auto", "mcp", "list"], false),
+            ]
         } else {
             vec![
                 (vec!["--resume", "session-1"], true),
@@ -514,7 +589,7 @@ mod tests {
         let output_path = root.join("arguments.jsonl");
         let mut script = String::new();
         let mut expected = Vec::<Vec<String>>::new();
-        for adapter in ["codex", "claude-code"] {
+        for adapter in ["codex", "claude-code", "agy"] {
             script.push_str(&format!("function Test-Launch {{\n{}ConvertTo-Json -InputObject @(@($lunaMuxDefaultArguments) + @($args)) -Compress | Add-Content -Encoding UTF8 -LiteralPath {}\n}}\n", powershell_launch_defaults_at(adapter, &defaults), crate::shell_quoting::powershell_quote(&output_path.to_string_lossy())));
             for enabled in [false, true] {
                 script.push_str(&format!(
@@ -598,7 +673,7 @@ mod tests {
         let output_path = root.join("arguments.txt");
         let mut script = String::new();
         let mut expected = String::new();
-        for adapter in ["codex", "claude-code"] {
+        for adapter in ["codex", "claude-code", "agy"] {
             for enabled in [false, true] {
                 script.push_str(&format!("test_launch() {{\n{}printf '%s\\n' BEGIN\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\"; done\n}}\n", posix_launch_defaults(adapter, if enabled { "true" } else { "false" })));
                 for (arguments, inherits) in permission_cases(adapter) {
@@ -669,6 +744,7 @@ mod tests {
         let partial: AgentLaunchSettings = serde_json::from_str(r#"{"codexYolo":true}"#).unwrap();
         assert!(partial.codex_yolo);
         assert!(!partial.claude_code_yolo);
+        assert!(!partial.agy_yolo);
         db.set_setting(AGENT_LAUNCH_SETTINGS_KEY, &partial).unwrap();
         drop(db);
         let db = crate::database::Database::open(&path, "agent-launch-test").unwrap();
@@ -676,15 +752,17 @@ mod tests {
             db.get_setting(AGENT_LAUNCH_SETTINGS_KEY, AgentLaunchSettings::default()),
             partial
         );
-        let both = AgentLaunchSettings {
+        let all_enabled = AgentLaunchSettings {
             codex_yolo: true,
             claude_code_yolo: true,
+            agy_yolo: true,
         };
-        db.set_setting(AGENT_LAUNCH_SETTINGS_KEY, &both).unwrap();
+        db.set_setting(AGENT_LAUNCH_SETTINGS_KEY, &all_enabled)
+            .unwrap();
         db.set_setting(AGENT_LAUNCH_SETTINGS_KEY, &AgentLaunchSettings::default())
             .unwrap();
         assert_eq!(
-            db.get_setting(AGENT_LAUNCH_SETTINGS_KEY, both),
+            db.get_setting(AGENT_LAUNCH_SETTINGS_KEY, all_enabled),
             AgentLaunchSettings::default()
         );
         drop(db);
@@ -698,14 +776,22 @@ mod tests {
             AgentLaunchSettings {
                 codex_yolo: true,
                 claude_code_yolo: false,
+                agy_yolo: false,
             },
             AgentLaunchSettings {
                 codex_yolo: false,
                 claude_code_yolo: true,
+                agy_yolo: false,
+            },
+            AgentLaunchSettings {
+                codex_yolo: false,
+                claude_code_yolo: false,
+                agy_yolo: true,
             },
             AgentLaunchSettings {
                 codex_yolo: true,
                 claude_code_yolo: true,
+                agy_yolo: true,
             },
         ] {
             for profile in profiles() {
@@ -716,7 +802,8 @@ mod tests {
                 );
                 assert_eq!(
                     command.contains(" --dangerously-skip-permissions"),
-                    profile.adapter == "claude-code" && settings.claude_code_yolo
+                    (profile.adapter == "claude-code" && settings.claude_code_yolo)
+                        || (profile.adapter == "agy" && settings.agy_yolo)
                 );
                 if profile.adapter == "dsh-tui" || profile.adapter == "grok-build" {
                     assert_eq!(command, profile.command);
@@ -742,6 +829,7 @@ mod tests {
             resolve(DEFAULT_GROK_BUILD_PROFILE_ID).unwrap().adapter,
             "grok-build"
         );
+        assert_eq!(resolve(DEFAULT_AGY_PROFILE_ID).unwrap().adapter, "agy");
         assert!(resolve("unknown").is_err());
     }
 

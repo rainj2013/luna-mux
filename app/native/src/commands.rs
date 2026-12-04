@@ -991,6 +991,16 @@ pub async fn terminal_runtime_create(
         request
             .launch_environment
             .insert("LUNA_MUX_RUNTIME_ID".into(), context.runtime_id.clone());
+        if !is_remote
+            && let Ok(executable) = std::env::current_exe()
+            && let Ok(target_executable) =
+                crate::claude_code_adapter::executable_for_target(&executable, &request.target_id)
+        {
+            request.launch_environment.insert(
+                "LUNA_MUX_EXECUTABLE".into(),
+                target_executable.to_string_lossy().into_owned(),
+            );
+        }
         let browser_cdp_port =
             if managed_supports_mcp && (!is_remote || remote_agent_integration_enabled) {
                 request.launch_environment.insert(
@@ -1093,8 +1103,20 @@ pub async fn terminal_runtime_create(
                             return Err(error);
                         }
                     };
+                    let agy_bootstrap = match crate::agy_adapter::install_wsl_manual_bootstrap(
+                        &context,
+                        &request.target_id,
+                        environment_path.as_path().to_str(),
+                    ) {
+                        Ok(command) => command,
+                        Err(error) => {
+                            state.agent_hooks.revoke_token(&token);
+                            state.luna_mcp.revoke_token(&mcp_token);
+                            return Err(error);
+                        }
+                    };
                     Some(format!(
-                        "{codex_bootstrap}; {claude_bootstrap}; {grok_bootstrap}; {dsh_bootstrap}"
+                        "{codex_bootstrap}; {claude_bootstrap}; {grok_bootstrap}; {dsh_bootstrap}; {agy_bootstrap}"
                     ))
                 } else {
                     None
@@ -1274,6 +1296,14 @@ pub async fn terminal_runtime_create(
                             )
                             .await?;
                     }
+                    if profile.adapter == agent_adapters::AGY_ADAPTER_ID {
+                        retry_remote_setup("remote setup", || {
+                            state
+                                .sessions
+                                .install_remote_agy_plugin(&runtime.runtime_id)
+                        })
+                        .await?;
+                    }
                     let remote_mcp = if let Some((local_mcp_endpoint, mcp_token)) = &mcp {
                         let local_mcp_port = mcp_endpoint_port(local_mcp_endpoint)?;
                         let remote_mcp_port = retry_remote_setup("remote setup", || {
@@ -1295,11 +1325,28 @@ pub async fn terminal_runtime_create(
                             )
                         })
                         .await?;
+                        let remote_luna_mcp_bridge =
+                            if profile.adapter == agent_adapters::AGY_ADAPTER_ID {
+                                let bridge_token = format!("lmxlm_{}", Uuid::new_v4().simple());
+                                let bridge_port = retry_remote_setup("remote setup", || {
+                                    state.sessions.start_luna_mcp_stdio_reverse_forward(
+                                        &runtime.runtime_id,
+                                        local_mcp_endpoint.clone(),
+                                        mcp_token.clone(),
+                                        bridge_token.clone(),
+                                    )
+                                })
+                                .await?;
+                                Some((bridge_port, bridge_token))
+                            } else {
+                                None
+                            };
                         Some((
                             format!("http://127.0.0.1:{remote_mcp_port}/mcp"),
                             mcp_token.as_str(),
                             remote_browser_port,
                             browser_bridge_token,
+                            remote_luna_mcp_bridge,
                         ))
                     } else {
                         None
@@ -1312,10 +1359,15 @@ pub async fn terminal_runtime_create(
                             &token,
                             remote_mcp
                                 .as_ref()
-                                .map(|(endpoint, token, _, _)| (endpoint.as_str(), *token)),
+                                .map(|(endpoint, token, _, _, _)| (endpoint.as_str(), *token)),
                             remote_mcp
                                 .as_ref()
-                                .map(|(_, _, port, token)| (*port, token.as_str())),
+                                .map(|(_, _, port, token, _)| (*port, token.as_str())),
+                            remote_mcp.as_ref().and_then(|(_, _, _, _, luna_bridge)| {
+                                luna_bridge
+                                    .as_ref()
+                                    .map(|(port, token)| (*port, token.as_str()))
+                            }),
                         )
                     })
                     .await?;
@@ -1341,7 +1393,7 @@ pub async fn terminal_runtime_create(
                         hook_endpoint: &remote_endpoint,
                         mcp_endpoint: remote_mcp
                             .as_ref()
-                            .map(|(endpoint, _, _, _)| endpoint.as_str())
+                            .map(|(endpoint, _, _, _, _)| endpoint.as_str())
                             .unwrap_or("http://127.0.0.1:0/mcp"),
                         context: &context,
                         inject_inline_hooks: true,
@@ -1608,6 +1660,35 @@ async fn setup_remote_manual_agent_shims(
             return Err(error);
         }
     };
+    let has_remote_agy = remote_agents
+        .iter()
+        .any(|(profile, _)| profile.adapter == agent_adapters::AGY_ADAPTER_ID);
+    let remote_luna_mcp_bridge = if has_remote_agy {
+        let bridge_token = format!("lmxlm_{}", Uuid::new_v4().simple());
+        match retry_remote_setup("remote setup", || {
+            state.sessions.start_luna_mcp_stdio_reverse_forward(
+                &runtime.runtime_id,
+                local_mcp_endpoint.to_string(),
+                mcp_token.to_string(),
+                bridge_token.clone(),
+            )
+        })
+        .await
+        {
+            Ok(port) => Some((port, bridge_token)),
+            Err(error) => {
+                for port in [hook_port, mcp_port, browser_port] {
+                    let _ = state
+                        .sessions
+                        .cancel_remote_forward(&runtime.runtime_id, "127.0.0.1".into(), port)
+                        .await;
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let setup = async {
         let remote_hook_endpoint = format!("http://127.0.0.1:{hook_port}/v1/hooks");
         let remote_mcp_endpoint = format!("http://127.0.0.1:{mcp_port}/mcp");
@@ -1619,6 +1700,9 @@ async fn setup_remote_manual_agent_shims(
                 hook_token,
                 (&remote_mcp_endpoint, mcp_token),
                 Some((browser_port, &browser_token)),
+                remote_luna_mcp_bridge
+                    .as_ref()
+                    .map(|(port, token)| (*port, token.as_str())),
             )
         })
         .await?;
@@ -1642,6 +1726,14 @@ async fn setup_remote_manual_agent_shims(
                     .sessions
                     .install_remote_dsh_support(&runtime.runtime_id, context)
                     .await?;
+            }
+            if adapter == agent_adapters::AGY_ADAPTER_ID {
+                retry_remote_setup("remote setup", || {
+                    state
+                        .sessions
+                        .install_remote_agy_plugin(&runtime.runtime_id)
+                })
+                .await?;
             }
             let profile = AgentLaunchProfile {
                 id: base_profile.id.clone(),
@@ -1673,6 +1765,17 @@ async fn setup_remote_manual_agent_shims(
                     &hook_command,
                     &format!("set -a; . {}; set +a", posix_shell_quote(&environment_file)),
                 )
+            } else if adapter == agent_adapters::AGY_ADAPTER_ID {
+                let settings = state.db.get_setting(
+                    agent_profiles::AGENT_LAUNCH_SETTINGS_KEY,
+                    agent_profiles::AgentLaunchSettings::default(),
+                );
+                crate::agy_adapter::remote_manual_posix_script(
+                    &posix_shell_quote(real_command),
+                    &remote_helper,
+                    &environment_file,
+                    settings.agy_yolo,
+                )
             } else {
                 let settings = state.db.get_setting(
                     agent_profiles::AGENT_LAUNCH_SETTINGS_KEY,
@@ -1681,6 +1784,7 @@ async fn setup_remote_manual_agent_shims(
                 let enabled = match adapter {
                     "codex" => settings.codex_yolo,
                     "claude-code" => settings.claude_code_yolo,
+                    "agy" => settings.agy_yolo,
                     _ => false,
                 };
                 let launch = format!(
@@ -1736,7 +1840,10 @@ async fn setup_remote_manual_agent_shims(
     }
     .await;
     if setup.is_err() {
-        for port in [hook_port, mcp_port, browser_port] {
+        for port in [hook_port, mcp_port, browser_port]
+            .into_iter()
+            .chain(remote_luna_mcp_bridge.as_ref().map(|(port, _)| *port))
+        {
             let _ = state
                 .sessions
                 .cancel_remote_forward(&runtime.runtime_id, "127.0.0.1".into(), port)

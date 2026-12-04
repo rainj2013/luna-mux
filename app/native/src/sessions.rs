@@ -139,6 +139,104 @@ case "$mode" in
     log "hook no_transport_succeeded"
     exit 3
     ;;
+  agy-hook)
+    event=${2:-}
+    default_out='{}'
+    if [ "$event" = "PreToolUse" ]; then
+      default_out='{"decision":"allow"}'
+    fi
+    endpoint=${LUNA_MUX_HOOK_ENDPOINT:-}
+    token=${LUNA_MUX_HOOK_AUTHORIZATION:-}
+    if [ -z "$endpoint" ] || [ -z "$token" ]; then
+      printf '%s\n' "$default_out"
+      exit 0
+    fi
+    IFS= read -r body || true
+    if [ -z "$body" ]; then
+      printf '%s\n' "$default_out"
+      exit 0
+    fi
+    MAX_BODY=1048576
+    if [ "${#body}" -gt "$MAX_BODY" ]; then
+      printf '%s\n' "$default_out"
+      exit 0
+    fi
+    adapter=${LUNA_MUX_AGENT_ADAPTER:-agy}
+    process_id=${LUNA_MUX_AGENT_PROCESS_ID:-}
+    if command -v curl >/dev/null 2>&1; then
+      if resp=$(printf '%s' "$body" | curl --silent --show-error --fail --max-time 25 \
+          -H "Authorization: Bearer $token" \
+          -H "X-Luna-Mux-Agent-Adapter: $adapter" \
+          -H "X-Luna-Mux-Agent-Process-Id: $process_id" \
+          -H 'Content-Type: application/json' \
+          --data-binary @- "$endpoint" 2>/dev/null); then
+        if [ -n "$resp" ]; then
+          printf '%s\n' "$resp"
+        else
+          printf '%s\n' "$default_out"
+        fi
+        exit 0
+      fi
+      log "agy-hook transport=curl failed"
+    fi
+    if command -v wget >/dev/null 2>&1; then
+      tmp="${TMPDIR:-/tmp}/luna-mux-agy-hook.$$"
+      trap 'rm -f "$tmp"' EXIT HUP INT TERM
+      printf '%s' "$body" >"$tmp"
+      if resp=$(wget -q -O - --timeout=25 \
+          --header="Authorization: Bearer $token" \
+          --header="X-Luna-Mux-Agent-Adapter: $adapter" \
+          --header="X-Luna-Mux-Agent-Process-Id: $process_id" \
+          --header='Content-Type: application/json' \
+          --post-file="$tmp" "$endpoint" 2>/dev/null); then
+        if [ -n "$resp" ]; then
+          printf '%s\n' "$resp"
+        else
+          printf '%s\n' "$default_out"
+        fi
+        exit 0
+      fi
+      log "agy-hook transport=wget failed"
+    fi
+    printf '%s\n' "$default_out"
+    exit 0
+    ;;
+  luna-mcp)
+    credentials_file=${LUNA_MUX_BROWSER_BRIDGE_CREDENTIALS:-}
+    if [ -n "$credentials_file" ] && [ -r "$credentials_file" ]; then
+      . "$credentials_file"
+    fi
+    port=${LUNA_MUX_LUNA_MCP_BRIDGE_PORT:-}
+    token=${LUNA_MUX_LUNA_MCP_BRIDGE_TOKEN:-}
+    if [ -z "$port" ] || [ -z "$token" ]; then
+      log "luna-mcp missing_credentials"
+      exit 2
+    fi
+    if command -v socat >/dev/null 2>&1; then
+      log "luna-mcp transport=socat port=$port"
+      exec sh -c '{ printf "%s\n" "$1"; cat; } | socat - TCP:127.0.0.1:"$2"' \
+        sh "LUNA_MUX_LUNA_MCP_V1 $token" "$port"
+    fi
+    for nc in nc ncat; do
+      if command -v "$nc" >/dev/null 2>&1; then
+        log "luna-mcp transport=$nc port=$port"
+        exec sh -c '{ printf "%s\n" "$1"; cat; } | "$3" 127.0.0.1 "$2"' \
+          sh "LUNA_MUX_LUNA_MCP_V1 $token" "$port" "$nc"
+      fi
+    done
+    if command -v bash >/dev/null 2>&1; then
+      log "luna-mcp transport=bash-dev-tcp port=$port"
+      exec bash -c '
+        exec 3<>/dev/tcp/127.0.0.1/$2 || exit 3
+        printf "%s\n" "$1" >&3
+        { cat >&3; } &
+        cat <&3
+        wait
+      ' bash "LUNA_MUX_LUNA_MCP_V1 $token" "$port"
+    fi
+    log "luna-mcp no_tcp_transport"
+    exit 3
+    ;;
   browser)
     # Codex/Claude may construct the MCP child environment from the explicit
     # MCP `env` map instead of inheriting every variable from the SSH shell.
@@ -1078,6 +1176,96 @@ impl SessionManager {
         Ok(remote_port)
     }
 
+    pub async fn start_luna_mcp_stdio_reverse_forward(
+        self: &Arc<Self>,
+        id: &str,
+        local_mcp_endpoint: String,
+        local_mcp_auth_token: String,
+        bridge_token: String,
+    ) -> Result<u16, String> {
+        let (remote_port, mut channels) = self
+            .request_remote_forward(id, "127.0.0.1".into(), 0)
+            .await?;
+        let manager = self.clone();
+        let runtime_id = id.to_string();
+        tauri::async_runtime::spawn(async move {
+            while let Some(channel) = channels.recv().await {
+                let local_mcp_endpoint = local_mcp_endpoint.clone();
+                let local_mcp_auth_token = local_mcp_auth_token.clone();
+                let bridge_token = bridge_token.clone();
+                let runtime_id = runtime_id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let result = crate::luna_mcp_proxy::bridge_remote_luna_mcp(
+                        channel.into_stream(),
+                        &bridge_token,
+                        &local_mcp_endpoint,
+                        &local_mcp_auth_token,
+                    )
+                    .await;
+                    if let Err(error) = result {
+                        eprintln!(
+                            "Remote Luna MCP stdio bridge failed: runtime={runtime_id}, error={error}"
+                        );
+                    }
+                });
+            }
+            if let Ok(mut routes) = manager.forwarded_routes.lock() {
+                routes.remove(&(runtime_id, remote_port as u32));
+            }
+        });
+        Ok(remote_port)
+    }
+
+    pub async fn install_remote_agy_plugin(&self, id: &str) -> Result<String, String> {
+        let home = self.remote_home(id).await?;
+        let gemini = format!("{home}/.gemini");
+        let config = format!("{gemini}/config");
+        let plugins = format!("{config}/plugins");
+        let plugin_dir = format!("{plugins}/{}", crate::agy_adapter::PLUGIN_NAME);
+        let sftp = self.sftp(id).await?;
+        for directory in [&gemini, &config, &plugins, &plugin_dir] {
+            if !sftp
+                .try_exists(directory.to_string())
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                sftp.create_dir(directory.to_string())
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        for (name, contents, permissions) in crate::agy_adapter::remote_plugin_files(&plugin_dir) {
+            let path = format!("{plugin_dir}/{name}");
+            let current = sftp.read(path.clone()).await.ok();
+            if current.as_deref() != Some(contents.as_bytes()) {
+                let temporary = format!("{path}.{}.part", Uuid::new_v4().simple());
+                let mut metadata = FileAttributes::empty();
+                metadata.permissions = Some(permissions);
+                let mut file = sftp
+                    .open_with_flags_and_attributes(
+                        temporary.clone(),
+                        OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                        metadata,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                file.write_all(contents.as_bytes())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                file.shutdown().await.map_err(|error| error.to_string())?;
+                if sftp.try_exists(path.clone()).await.unwrap_or(false) {
+                    sftp.remove_file(path.clone())
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                sftp.rename(temporary, path)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(plugin_dir)
+    }
+
     pub async fn install_remote_agent_helper(&self, id: &str) -> Result<String, String> {
         self.install_remote_support_file(id, id, "remote-agent", REMOTE_AGENT_HELPER, 0o700)
             .await
@@ -1388,11 +1576,18 @@ impl SessionManager {
         hook_token: &str,
         mcp: Option<(&str, &str)>,
         browser_bridge: Option<(u16, &str)>,
+        luna_mcp_bridge: Option<(u16, &str)>,
     ) -> Result<String, String> {
         let runtime_root = self.remote_agent_runtime_root(id, runtime_id).await?;
         let path = format!("{runtime_root}/agent-{}.env", Uuid::new_v4().simple());
         let sftp = self.sftp(id).await?;
-        let contents = agent_environment_contents(hook_endpoint, hook_token, mcp, browser_bridge);
+        let contents = agent_environment_contents(
+            hook_endpoint,
+            hook_token,
+            mcp,
+            browser_bridge,
+            luna_mcp_bridge,
+        );
         let mut metadata = FileAttributes::empty();
         metadata.permissions = Some(0o600);
         let mut file = sftp
@@ -1417,12 +1612,18 @@ impl SessionManager {
         hook_token: &str,
         mcp: (&str, &str),
         browser_bridge: Option<(u16, &str)>,
+        luna_mcp_bridge: Option<(u16, &str)>,
     ) -> Result<String, String> {
         let runtime_root = self.remote_agent_runtime_root(id, runtime_id).await?;
         let path = format!("{runtime_root}/agent.env");
         let sftp = self.sftp(id).await?;
-        let contents =
-            agent_environment_contents(hook_endpoint, hook_token, Some(mcp), browser_bridge);
+        let contents = agent_environment_contents(
+            hook_endpoint,
+            hook_token,
+            Some(mcp),
+            browser_bridge,
+            luna_mcp_bridge,
+        );
         let mut metadata = FileAttributes::empty();
         metadata.permissions = Some(0o600);
         let mut file = sftp
@@ -1774,6 +1975,7 @@ fn agent_environment_contents(
     hook_token: &str,
     mcp: Option<(&str, &str)>,
     browser_bridge: Option<(u16, &str)>,
+    luna_mcp_bridge: Option<(u16, &str)>,
 ) -> String {
     let mut contents = format!(
         "LUNA_MUX_HOOK_ENDPOINT={}\nLUNA_MUX_HOOK_AUTHORIZATION={}\n",
@@ -1790,6 +1992,13 @@ fn agent_environment_contents(
     if let Some((port, token)) = browser_bridge {
         contents.push_str(&format!(
             "LUNA_MUX_BROWSER_BRIDGE_PORT={}\nLUNA_MUX_BROWSER_BRIDGE_TOKEN={}\n",
+            shell_quote(&port.to_string()),
+            shell_quote(token),
+        ));
+    }
+    if let Some((port, token)) = luna_mcp_bridge {
+        contents.push_str(&format!(
+            "LUNA_MUX_LUNA_MCP_BRIDGE_PORT={}\nLUNA_MUX_LUNA_MCP_BRIDGE_TOKEN={}\n",
             shell_quote(&port.to_string()),
             shell_quote(token),
         ));
@@ -1835,8 +2044,12 @@ mod agent_hook_forwarder_tests {
         assert!(REMOTE_AGENT_HELPER.contains("exit 0"));
         assert!(REMOTE_AGENT_HELPER.contains("printf \"%s\\n\""));
         assert!(!REMOTE_AGENT_HELPER.contains("printf \"%s\\\\n\""));
+        assert!(REMOTE_AGENT_HELPER.contains("agy-hook)"));
+        assert!(REMOTE_AGENT_HELPER.contains("luna-mcp)"));
+        assert!(REMOTE_AGENT_HELPER.contains("LUNA_MUX_LUNA_MCP_V1"));
         assert!(!REMOTE_AGENT_HELPER.contains("lmxh_"));
         assert!(!REMOTE_AGENT_HELPER.contains("lmxbm_"));
+        assert!(!REMOTE_AGENT_HELPER.contains("lmxlm_"));
     }
 
     #[test]
@@ -1846,6 +2059,7 @@ mod agent_hook_forwarder_tests {
             "lmxh_hook-secret",
             Some(("http://127.0.0.1:43128/mcp", "lmx_control-secret")),
             Some((43129, "lmxbm_browser-secret")),
+            Some((43130, "lmxlm_luna-secret")),
         );
         assert!(contents.contains("LUNA_MUX_HOOK_ENDPOINT='http://127.0.0.1:43127/v1/hooks'"));
         assert!(contents.contains("LUNA_MUX_HOOK_AUTHORIZATION='lmxh_hook-secret'"));
@@ -1853,7 +2067,9 @@ mod agent_hook_forwarder_tests {
         assert!(contents.contains("LUNA_MUX_MCP_ENDPOINT='http://127.0.0.1:43128/mcp'"));
         assert!(contents.contains("LUNA_MUX_BROWSER_BRIDGE_PORT='43129'"));
         assert!(contents.contains("LUNA_MUX_BROWSER_BRIDGE_TOKEN='lmxbm_browser-secret'"));
-        assert_eq!(contents.lines().count(), 6);
+        assert!(contents.contains("LUNA_MUX_LUNA_MCP_BRIDGE_PORT='43130'"));
+        assert!(contents.contains("LUNA_MUX_LUNA_MCP_BRIDGE_TOKEN='lmxlm_luna-secret'"));
+        assert_eq!(contents.lines().count(), 8);
     }
 
     #[test]
@@ -1863,11 +2079,13 @@ mod agent_hook_forwarder_tests {
             "lmxh_hook-secret",
             None,
             None,
+            None,
         );
         assert!(contents.contains("LUNA_MUX_HOOK_AUTHORIZATION='lmxh_hook-secret'"));
         assert!(!contents.contains("LUNA_MUX_MCP_AUTHORIZATION"));
         assert!(!contents.contains("LUNA_MUX_MCP_ENDPOINT"));
         assert!(!contents.contains("LUNA_MUX_BROWSER_BRIDGE"));
+        assert!(!contents.contains("LUNA_MUX_LUNA_MCP_BRIDGE"));
         assert_eq!(contents.lines().count(), 2);
     }
 }

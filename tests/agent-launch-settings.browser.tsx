@@ -8,7 +8,7 @@ import '../app/frontend/src/styles.css'
 
 // A component fixture: the production card uses a mock of the persisted API.
 // Exercise toggles, reload, delayed saves, save/load errors and both themes.
-let stored: AgentLaunchSettings = { codexYolo: false, claudeCodeYolo: false }
+let stored: AgentLaunchSettings = { codexYolo: false, claudeCodeYolo: false, agyYolo: false }
 let failSave = false
 let failLoad = false
 window.api = { settings: {

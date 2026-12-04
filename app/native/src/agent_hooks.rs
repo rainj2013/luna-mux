@@ -1005,12 +1005,13 @@ async fn receive_hook(
             Json(json!({ "error": "payloadTooLarge" })),
         ));
     }
-    let payload: Value = serde_json::from_slice(&body).map_err(|_| {
+    let mut payload: Value = serde_json::from_slice(&body).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "invalidJson" })),
         )
     })?;
+    normalize_hook_payload(&mut payload);
     let session_id = payload.get("session_id").and_then(Value::as_str);
     let process_id = payload
         .get("luna_mux_process_id")
@@ -1119,6 +1120,8 @@ async fn receive_hook(
                 Some(
                     "PreToolUse"
                         | "PostToolUse"
+                        | "PreInvocation"
+                        | "PostInvocation"
                         | "UserPromptSubmit"
                         | "PermissionRequest"
                         | "SubagentStart"
@@ -1145,9 +1148,7 @@ async fn receive_hook(
                         )
                     })?;
                 let event = service.record(agent, payload);
-                return Ok(Json(
-                    hook_response.unwrap_or_else(|| json!({ "sequence": event.sequence })),
-                ));
+                return Ok(Json(format_hook_receiver_response(&event, hook_response)));
             }
             if hook_event_name == Some("AgentProcessExit") {
                 for agent in service.agents_for_token(&token) {
@@ -1208,9 +1209,57 @@ async fn receive_hook(
             service.record(agent, payload)
         }
     };
-    Ok(Json(
-        hook_response.unwrap_or_else(|| json!({ "sequence": event.sequence })),
-    ))
+    Ok(Json(format_hook_receiver_response(&event, hook_response)))
+}
+
+fn format_hook_receiver_response(
+    event: &ManagedAgentEvent,
+    hook_response: Option<Value>,
+) -> Value {
+    if event.adapter_id == agent_adapters::AGY_ADAPTER_ID {
+        return agy_hook_response(&event.hook_event_name, hook_response);
+    }
+    hook_response.unwrap_or_else(|| json!({ "sequence": event.sequence }))
+}
+
+fn agy_hook_response(hook_event_name: &str, hook_response: Option<Value>) -> Value {
+    match hook_event_name {
+        "SessionStart" => json!({
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": crate::luna_mcp_proxy::rewrite_dotted_tool_names_for_agy(
+                            crate::codex_shim::LUNA_MUX_BROWSER_INSTRUCTIONS
+                        )
+                    }
+                }
+            ]
+        }),
+        "PreToolUse" => {
+            if let Some(response) = hook_response
+                && let Some(output) = response.get("hookSpecificOutput")
+                && output.get("permissionDecision").and_then(Value::as_str) == Some("deny")
+            {
+                return json!({
+                    "decision": "deny",
+                    "reason": output
+                        .get("permissionDecisionReason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Luna Mux denied this tool call")
+                });
+            }
+            json!({ "decision": "allow" })
+        }
+        _ => json!({}),
+    }
+}
+
+fn agy_default_hook_output(event_name: Option<&str>) -> &'static str {
+    if event_name == Some("PreToolUse") {
+        r#"{"decision":"allow"}"#
+    } else {
+        "{}"
+    }
 }
 
 #[cfg(test)]
@@ -1268,12 +1317,32 @@ fn status_for_hook_with_payload(
         {
             (ManagedAgentStatus::Working, None)
         }
+        "Stop" if adapter_id == agent_adapters::AGY_ADAPTER_ID => {
+            if payload.is_some_and(agy_stop_is_error) {
+                (ManagedAgentStatus::Error, None)
+            } else {
+                (ManagedAgentStatus::Completed, None)
+            }
+        }
         "Stop" | "SessionEnd" | "SubagentStop" | "RuntimeExit" | "AgentProcessExit" => {
             (ManagedAgentStatus::Completed, None)
         }
         "HookError" | "InvalidHookPayload" => (ManagedAgentStatus::Error, None),
         _ => (ManagedAgentStatus::Working, None),
     }
+}
+
+fn agy_stop_is_error(payload: &Value) -> bool {
+    let reason_is_error = payload
+        .get("terminationReason")
+        .or_else(|| payload.get("termination_reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| reason.eq_ignore_ascii_case("ERROR"));
+    let has_error = payload
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|message| !message.trim().is_empty());
+    reason_is_error || has_error
 }
 
 fn codex_permission_is_auto_approved(payload: &Value) -> bool {
@@ -1305,14 +1374,18 @@ pub fn try_run_hook_forwarder(args: &[String]) -> Option<i32> {
     if args.get(1).map(String::as_str) != Some("hook") {
         return None;
     }
+    let agy_event = option_value(args, "--agy-event");
     let endpoint =
         option_value(args, "--endpoint").or_else(|| std::env::var("LUNA_MUX_HOOK_ENDPOINT").ok());
     let token = option_value(args, "--token")
         .or_else(|| std::env::var("LUNA_MUX_HOOK_AUTHORIZATION").ok())
         .or_else(|| std::env::var("LUNA_MUX_HOOK_TOKEN").ok());
     let (Some(endpoint), Some(token)) = (endpoint, token) else {
-        // A persistent user hook also runs for Codex processes that Luna Mux
+        // A persistent user hook also runs for agent processes that Luna Mux
         // does not manage. Those invocations must remain completely inert.
+        if let Some(event_name) = agy_event.as_deref() {
+            println!("{}", agy_default_hook_output(Some(event_name)));
+        }
         return Some(0);
     };
     let mut limited = std::io::stdin().take((MAX_HOOK_BYTES + 1) as u64);
@@ -1321,7 +1394,13 @@ pub fn try_run_hook_forwarder(args: &[String]) -> Option<i32> {
         .next()
     {
         Some(Ok(payload)) => payload,
-        _ => return Some(2),
+        _ => {
+            if let Some(event_name) = agy_event.as_deref() {
+                println!("{}", agy_default_hook_output(Some(event_name)));
+                return Some(0);
+            }
+            return Some(2);
+        }
     };
     normalize_hook_payload(&mut payload);
     let process_id = std::env::var("LUNA_MUX_AGENT_PROCESS_ID")
@@ -1335,7 +1414,18 @@ pub fn try_run_hook_forwarder(args: &[String]) -> Option<i32> {
     let adapter_id = std::env::var("LUNA_MUX_AGENT_ADAPTER")
         .ok()
         .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            agy_event
+                .is_some()
+                .then(|| agent_adapters::AGY_ADAPTER_ID.to_string())
+        })
         .unwrap_or_else(|| agent_adapters::CODEX_ADAPTER_ID.into());
+    let payload_event_name = payload
+        .get("hook_event_name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| agy_event.clone());
+    let is_agy = adapter_id == agent_adapters::AGY_ADAPTER_ID || agy_event.is_some();
     let request_timeout = if is_agent_browser_tool(&payload) {
         // Browser startup and agent-browser warmup are bounded to 20 seconds
         // by the receiver. Keep the hook connected long enough to receive the
@@ -1361,7 +1451,12 @@ pub fn try_run_hook_forwarder(args: &[String]) -> Option<i32> {
         .build()
     {
         Ok(client) => client,
-        Err(_) => return Some(0),
+        Err(_) => {
+            if is_agy {
+                println!("{}", agy_default_hook_output(payload_event_name.as_deref()));
+            }
+            return Some(0);
+        }
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1379,8 +1474,10 @@ pub fn try_run_hook_forwarder(args: &[String]) -> Option<i32> {
             request_timeout,
         )
         .await?;
-        let has_hook_output =
-            response.get("hookSpecificOutput").is_some() || response.get("decision").is_some();
+        let has_hook_output = response.get("hookSpecificOutput").is_some()
+            || response.get("decision").is_some()
+            || response.get("injectSteps").is_some()
+            || (is_agy && response.is_object());
         Ok::<_, reqwest::Error>(has_hook_output.then_some(response))
     });
     Some(match result {
@@ -1395,7 +1492,12 @@ pub fn try_run_hook_forwarder(args: &[String]) -> Option<i32> {
         }
         // Fail open: Luna Mux tracking/browser routing must never block the
         // agent when the local hook service is unreachable or restarts.
-        Ok(None) | Err(_) => 0,
+        Ok(None) | Err(_) => {
+            if is_agy {
+                println!("{}", agy_default_hook_output(payload_event_name.as_deref()));
+            }
+            0
+        }
     })
 }
 
@@ -1406,6 +1508,8 @@ fn normalize_hook_payload(payload: &mut Value) {
     for (from, to) in [
         ("hookEventName", "hook_event_name"),
         ("sessionId", "session_id"),
+        ("conversationId", "session_id"),
+        ("transcriptPath", "transcript_path"),
         ("turnId", "turn_id"),
         ("toolName", "tool_name"),
         ("toolInput", "tool_input"),
@@ -1416,6 +1520,45 @@ fn normalize_hook_payload(payload: &mut Value) {
                 object.insert(to.into(), value);
             }
         }
+    }
+    if let Some(tool_call) = object.get("toolCall").and_then(Value::as_object).cloned() {
+        let mut normalized_name = tool_call.get("name").cloned();
+        let mut normalized_input = tool_call.get("args").cloned();
+        // Antigravity CLI invokes lazy MCP tools through `call_mcp_tool` with
+        // `args.ToolName` and `args.Arguments`.
+        if normalized_name.as_ref().and_then(Value::as_str) == Some("call_mcp_tool")
+            && let Some(args) = normalized_input.as_ref().and_then(Value::as_object)
+            && let Some(mcp_tool_name) = args
+                .get("ToolName")
+                .or_else(|| args.get("toolName"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+        {
+            normalized_name = Some(Value::String(mcp_tool_name.to_string()));
+            if let Some(mcp_arguments) = args
+                .get("Arguments")
+                .or_else(|| args.get("arguments"))
+                .cloned()
+            {
+                normalized_input = Some(mcp_arguments);
+            }
+        }
+        if !object.contains_key("tool_name")
+            && let Some(name) = normalized_name
+        {
+            object.insert("tool_name".into(), name);
+        }
+        if !object.contains_key("tool_input")
+            && let Some(args) = normalized_input
+        {
+            object.insert("tool_input".into(), args);
+        }
+    }
+    if let Some(tool_input) = object.get_mut("tool_input").and_then(Value::as_object_mut)
+        && !tool_input.contains_key("command")
+        && let Some(command_line) = tool_input.get("CommandLine").cloned()
+    {
+        tool_input.insert("command".into(), command_line);
     }
 }
 
@@ -2655,5 +2798,113 @@ mod tests {
                 "missing {expected}; {diagnostics}"
             );
         }
+    }
+
+    #[test]
+    fn normalizes_agy_payload_and_formats_agy_responses() {
+        let mut payload = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-42",
+            "transcriptPath": "/tmp/transcript.jsonl",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "open -a 'Google Chrome' https://example.com"
+                }
+            }
+        });
+        normalize_hook_payload(&mut payload);
+        assert_eq!(payload["hook_event_name"], "PreToolUse");
+        assert_eq!(payload["session_id"], "conv-42");
+        assert_eq!(payload["transcript_path"], "/tmp/transcript.jsonl");
+        assert_eq!(payload["tool_name"], "run_command");
+        assert_eq!(
+            payload["tool_input"]["command"],
+            "open -a 'Google Chrome' https://example.com"
+        );
+
+        let deny = agy_hook_response("PreToolUse", browser_routing_hook_response(&payload));
+        assert_eq!(deny["decision"], "deny");
+        assert!(deny["reason"].as_str().is_some_and(|r| !r.is_empty()));
+
+        let allow = agy_hook_response("PreToolUse", None);
+        assert_eq!(allow, json!({ "decision": "allow" }));
+
+        let session_start = agy_hook_response("SessionStart", None);
+        assert!(
+            session_start["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .is_some_and(|text| text.contains("Luna Mux tool routing contract"))
+        );
+
+        assert_eq!(agy_hook_response("Stop", None), json!({}));
+
+        let mut mcp_browser_call = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-43",
+            "toolCall": {
+                "id": "call_1",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "luna-mux_agent_browser",
+                    "ToolName": "agent_browser_open",
+                    "Arguments": { "url": "https://example.com" }
+                }
+            }
+        });
+        normalize_hook_payload(&mut mcp_browser_call);
+        assert_eq!(mcp_browser_call["tool_name"], "agent_browser_open");
+        assert!(is_agent_browser_tool(&mcp_browser_call));
+        assert!(browser_routing_hook_response(&mcp_browser_call).is_none());
+
+        let mut named_session_call = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-43",
+            "toolCall": {
+                "id": "call_2",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "luna-mux_agent_browser",
+                    "ToolName": "agent_browser_open",
+                    "Arguments": { "url": "https://example.com", "session": "custom" }
+                }
+            }
+        });
+        normalize_hook_payload(&mut named_session_call);
+        assert!(is_agent_browser_tool(&named_session_call));
+        let denied = agy_hook_response(
+            "PreToolUse",
+            browser_routing_hook_response(&named_session_call),
+        );
+        assert_eq!(denied["decision"], "deny");
+    }
+
+    #[test]
+    fn agy_stop_status_distinguishes_completed_and_error() {
+        assert_eq!(
+            status_for_hook_with_payload(
+                "Stop",
+                agent_adapters::AGY_ADAPTER_ID,
+                Some(&json!({ "terminationReason": "NO_TOOL_CALL", "error": "" })),
+            ),
+            (ManagedAgentStatus::Completed, None)
+        );
+        assert_eq!(
+            status_for_hook_with_payload(
+                "Stop",
+                agent_adapters::AGY_ADAPTER_ID,
+                Some(&json!({ "terminationReason": "ERROR", "error": "rate limit" })),
+            ),
+            (ManagedAgentStatus::Error, None)
+        );
+        assert_eq!(
+            status_for_hook_with_payload(
+                "Stop",
+                agent_adapters::AGY_ADAPTER_ID,
+                Some(&json!({ "terminationReason": "USER_CANCELED", "error": "" })),
+            ),
+            (ManagedAgentStatus::Completed, None)
+        );
     }
 }

@@ -38,7 +38,7 @@ window.api = {
     },
   },
   settings: {
-    async getAgentLaunch() { return { codexYolo: false, claudeCodeYolo: false } },
+    async getAgentLaunch() { return { codexYolo: false, claudeCodeYolo: false, agyYolo: false } },
     async getAgentSftpEnabled() { return false },
   },
 } as AppApi

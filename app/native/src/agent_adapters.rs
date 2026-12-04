@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::{
     agent_profiles::{
-        AgentLaunchProfile, DEFAULT_CLAUDE_CODE_PROFILE_ID, DEFAULT_CODEX_PROFILE_ID,
-        DEFAULT_DSH_TUI_PROFILE_ID, DEFAULT_GROK_BUILD_PROFILE_ID,
+        AgentLaunchProfile, DEFAULT_AGY_PROFILE_ID, DEFAULT_CLAUDE_CODE_PROFILE_ID,
+        DEFAULT_CODEX_PROFILE_ID, DEFAULT_DSH_TUI_PROFILE_ID, DEFAULT_GROK_BUILD_PROFILE_ID,
     },
     terminal_runtime_contract::{TerminalManagedAgentContext, TerminalRuntimeContext},
 };
@@ -12,6 +12,7 @@ pub const CODEX_ADAPTER_ID: &str = "codex";
 pub const CLAUDE_CODE_ADAPTER_ID: &str = "claude-code";
 pub const GROK_BUILD_ADAPTER_ID: &str = "grok-build";
 pub const DSH_TUI_ADAPTER_ID: &str = "dsh-tui";
+pub const AGY_ADAPTER_ID: &str = "agy";
 
 pub struct ManagedAgentLaunch<'a> {
     pub profile: &'a AgentLaunchProfile,
@@ -50,6 +51,43 @@ struct CodexAdapter;
 struct ClaudeCodeAdapter;
 struct GrokBuildAdapter;
 struct DshTuiAdapter;
+struct AgyAdapter;
+
+impl AgentAdapter for AgyAdapter {
+    fn id(&self) -> &'static str {
+        AGY_ADAPTER_ID
+    }
+    fn profile(&self) -> AgentLaunchProfile {
+        AgentLaunchProfile {
+            id: DEFAULT_AGY_PROFILE_ID.into(),
+            label: "Antigravity CLI".into(),
+            adapter: self.id().into(),
+            command: "agy".into(),
+            built_in: true,
+        }
+    }
+    fn automatic_profile_id(&self) -> &'static str {
+        "agy.auto"
+    }
+    fn install_manual_shim(
+        &self,
+        context: &TerminalRuntimeContext,
+        _hook_endpoint: Option<&str>,
+        _mcp_endpoint: Option<&str>,
+        resolved_command: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
+        crate::agy_adapter::install(context, resolved_command)
+    }
+    fn managed_command(&self, launch: &ManagedAgentLaunch<'_>) -> Result<String, String> {
+        crate::agy_adapter::managed_command(launch)
+    }
+    fn supports_managed_mcp(&self) -> bool {
+        true
+    }
+    fn requires_remote_hook_helper(&self) -> bool {
+        true
+    }
+}
 
 impl AgentAdapter for DshTuiAdapter {
     fn id(&self) -> &'static str {
@@ -223,13 +261,15 @@ static CODEX_ADAPTER: CodexAdapter = CodexAdapter;
 static CLAUDE_CODE_ADAPTER: ClaudeCodeAdapter = ClaudeCodeAdapter;
 static GROK_BUILD_ADAPTER: GrokBuildAdapter = GrokBuildAdapter;
 static DSH_TUI_ADAPTER: DshTuiAdapter = DshTuiAdapter;
+static AGY_ADAPTER: AgyAdapter = AgyAdapter;
 
-fn adapters() -> [&'static dyn AgentAdapter; 4] {
+fn adapters() -> [&'static dyn AgentAdapter; 5] {
     [
         &CODEX_ADAPTER,
         &CLAUDE_CODE_ADAPTER,
         &GROK_BUILD_ADAPTER,
         &DSH_TUI_ADAPTER,
+        &AGY_ADAPTER,
     ]
 }
 
@@ -349,7 +389,7 @@ mod tests {
             .iter()
             .map(|profile| profile.id.as_str())
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(profiles.len(), 4);
+        assert_eq!(profiles.len(), 5);
         assert_eq!(ids.len(), profiles.len());
         assert_eq!(automatic_profile_id(CODEX_ADAPTER_ID), "codex.auto");
         assert_eq!(
@@ -369,6 +409,9 @@ mod tests {
         assert!(supports_managed_mcp(DSH_TUI_ADAPTER_ID));
         assert!(requires_remote_hook_helper(DSH_TUI_ADAPTER_ID));
         assert_eq!(automatic_profile_id(DSH_TUI_ADAPTER_ID), "dsh-tui.auto");
+        assert!(supports_managed_mcp(AGY_ADAPTER_ID));
+        assert!(requires_remote_hook_helper(AGY_ADAPTER_ID));
+        assert_eq!(automatic_profile_id(AGY_ADAPTER_ID), "agy.auto");
     }
 
     #[test]
@@ -447,6 +490,11 @@ mod tests {
                 // Remote configuration is uploaded over SFTP; keep canonical PTY
                 // input short and free of embedded config/credential material.
                 assert_eq!(command, "'/home/user/.luna-mux/bin/dsh-tui-launch'");
+            } else if profile.adapter == AGY_ADAPTER_ID {
+                assert!(command.contains("AgentProcessStart"), "{command}");
+                assert!(command.contains("AgentProcessExit"), "{command}");
+                assert!(command.contains("LUNA_MUX_REMOTE_AGENT"), "{command}");
+                assert!(command.contains("remote-agent"), "{command}");
             } else if profile.adapter == GROK_BUILD_ADAPTER_ID {
                 assert!(command.contains("AgentProcessStart"), "{command}");
                 assert!(command.contains("AgentProcessExit"), "{command}");

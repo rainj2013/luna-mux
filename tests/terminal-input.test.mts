@@ -5,6 +5,7 @@ import { agentAdapterId, agentImagePasteInput, codexControlMInput, codexPasteMod
 test('image paste uses each Agent adapter\'s native shortcut', () => {
   assert.equal(agentImagePasteInput('codex', 'win32'), '\x16')
   assert.equal(agentImagePasteInput('grok-build', 'win32'), '\x16')
+  assert.equal(agentImagePasteInput('agy', 'win32'), '\x16')
   assert.equal(agentImagePasteInput('claude-code', 'win32'), '\x1bv')
   assert.equal(agentImagePasteInput('claude-code', 'darwin'), '\x16')
   assert.equal(agentImagePasteInput(undefined, 'linux'), '\x16')
@@ -55,6 +56,8 @@ test('managed Codex is known from its launch profile before the first hook event
   assert.equal(agentAdapterId(undefined, 'grok-build.default'), 'grok-build')
   assert.equal(agentAdapterId(undefined, 'dsh-tui.default'), 'dsh-tui')
   assert.equal(agentAdapterId(undefined, 'dsh-tui.auto'), 'dsh-tui')
+  assert.equal(agentAdapterId(undefined, 'agy.default'), 'agy')
+  assert.equal(agentAdapterId(undefined, 'agy.auto'), 'agy')
   assert.equal(agentAdapterId(undefined, 'claude-code.auto'), 'claude-code')
 })
 

@@ -27,6 +27,7 @@ export default {
   "app.agentLaunchYoloHelp": "When enabled, agents newly started from Luna terminals run actions without asking for approval each time.",
   "app.agentLaunchCodexHelp": "Skip action approvals and disable sandbox isolation.",
   "app.agentLaunchClaudeHelp": "Skip permission prompts before running actions.",
+  "app.agentLaunchAgyHelp": "Auto-approve all tool permission requests without prompting.",
   "app.agentLaunchYoloLabel": "Skip approvals for {{name}} by default",
   "app.agentLaunchLoadFailed": "Could not load launch settings. Reopen the Agent tab to retry.",
   "app.agentLaunchSaveFailed": "Could not save. Settings are unchanged; please retry.",

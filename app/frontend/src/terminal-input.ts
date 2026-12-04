@@ -7,9 +7,11 @@ const launchProfileAdapters: Record<string, string> = {
   'codex.default': 'codex',
   'claude-code.default': 'claude-code',
   'grok-build.default': 'grok-build',
+  'agy.default': 'agy',
   'codex.auto': 'codex',
   'claude-code.auto': 'claude-code',
-  'grok-build.auto': 'grok-build'
+  'grok-build.auto': 'grok-build',
+  'agy.auto': 'agy'
 }
 
 export type AgentImagePasteMode = 'control-v' | 'alt-v'
@@ -18,7 +20,8 @@ const defaultImagePasteMode: AgentImagePasteMode = 'control-v'
 const imagePasteModes: Record<string, AgentImagePasteMode> = {
   codex: 'control-v',
   'claude-code': 'alt-v',
-  'grok-build': 'control-v'
+  'grok-build': 'control-v',
+  agy: 'control-v'
 }
 
 export function agentAdapterId(adapterId: string | undefined, launchProfileId: string): string | undefined {

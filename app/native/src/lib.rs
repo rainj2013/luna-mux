@@ -3,6 +3,7 @@ mod agent_command;
 mod agent_hooks;
 mod agent_profiles;
 mod agent_session_title;
+mod agy_adapter;
 mod ai;
 mod app_icon;
 mod browser_proxy;

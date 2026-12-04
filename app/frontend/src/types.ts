@@ -153,6 +153,7 @@ export type ManagedAgentEvidence = 'structuredHook' | 'terminalHeuristic'
 export interface AgentLaunchSettings {
   codexYolo: boolean
   claudeCodeYolo: boolean
+  agyYolo: boolean
 }
 
 export interface AgentLaunchProfile {

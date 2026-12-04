@@ -27,6 +27,7 @@ export default {
   "app.agentLaunchYoloHelp": "开启后，从 Luna 终端新启动的 Agent 将直接执行操作，无需逐次审批。",
   "app.agentLaunchCodexHelp": "跳过操作审批，同时关闭沙箱隔离。",
   "app.agentLaunchClaudeHelp": "跳过操作前的权限确认。",
+  "app.agentLaunchAgyHelp": "自动批准所有工具权限请求，无需逐次确认。",
   "app.agentLaunchYoloLabel": "{{name}} 默认启用免审批模式",
   "app.agentLaunchLoadFailed": "无法读取启动设置，请重新打开 Agent 页重试。",
   "app.agentLaunchSaveFailed": "保存失败，设置未更改，请重试。",
