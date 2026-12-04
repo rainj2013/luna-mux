@@ -37,9 +37,16 @@ try {
   const extracted = path.join(temporary, 'extracted')
   await writeFile(archivePath, archive)
   const powershell = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
+  const extractEnv = { ...process.env, LUNA_CONPTY_ARCHIVE: archivePath, LUNA_CONPTY_EXTRACTED: extracted }
+  // Windows GitHub runners execute under pwsh (PowerShell 7) and export a
+  // PowerShell 7 PSModulePath that breaks PowerShell 5.1's Expand-Archive.
+  // Extract directly via .NET's 2-argument ZipFile API and clear PSModulePath.
+  for (const key of Object.keys(extractEnv)) {
+    if (key.toLowerCase() === 'psmodulepath') delete extractEnv[key]
+  }
   const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-    'Expand-Archive -LiteralPath $env:LUNA_CONPTY_ARCHIVE -DestinationPath $env:LUNA_CONPTY_EXTRACTED -ErrorAction Stop'], {
-    env: { ...process.env, LUNA_CONPTY_ARCHIVE: archivePath, LUNA_CONPTY_EXTRACTED: extracted },
+    'Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:LUNA_CONPTY_ARCHIVE, $env:LUNA_CONPTY_EXTRACTED)'], {
+    env: extractEnv,
     encoding: 'utf8', windowsHide: true, timeout: 60000, maxBuffer: 1024 * 1024
   })
   if (result.error) throw result.error
