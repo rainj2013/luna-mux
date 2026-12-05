@@ -1187,12 +1187,14 @@ mod tests {
         .expect("fake Codex launcher is available");
         let generated_shim =
             std::fs::read_to_string(root.join("codex.ps1")).expect("read generated Codex shim");
+        let canonical_native = canonicalize_windows_path(&native);
+        let canonical_launcher = canonicalize_windows_path(&launcher);
         assert!(
-            generated_shim.contains(&native.to_string_lossy().replace('\'', "''")),
+            generated_shim.contains(&canonical_native.to_string_lossy().replace('\'', "''")),
             "generated shim did not retain the native Codex executable"
         );
         assert!(
-            !generated_shim.contains(&launcher.to_string_lossy().replace('\'', "''")),
+            !generated_shim.contains(&canonical_launcher.to_string_lossy().replace('\'', "''")),
             "generated shim used the command-length-limited npm launcher"
         );
         assert!(generated_shim.contains("$psi.EnvironmentVariables['CODEX_MANAGED_PACKAGE_ROOT']"));
