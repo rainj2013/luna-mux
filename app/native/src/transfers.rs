@@ -120,6 +120,17 @@ impl TransferManager {
         Ok(result)
     }
 
+    pub fn cancel_all(&self) {
+        let ids = self
+            .tasks
+            .lock()
+            .map(|items| items.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        for id in ids {
+            self.cancel(&id);
+        }
+    }
+
     pub fn cancel(&self, id: &str) {
         let internal = self
             .tasks
@@ -130,7 +141,21 @@ impl TransferManager {
             return;
         };
         internal.cancelled.store(true, Ordering::Release);
-        self.resolve_conflict(id, ConflictResolution::Skip, false);
+        let removed_queued = if let Ok(mut state) = self.conflicts.lock() {
+            if state.active.as_deref() != Some(id) {
+                state.queue.retain(|queued| queued != id);
+                state.waiters.remove(id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(waiter) = removed_queued {
+            let _ = waiter.sender.send(ConflictResolution::Skip);
+        } else {
+            self.resolve_conflict(id, ConflictResolution::Skip, false);
+        }
         self.mutate(&internal, |task| {
             task.status = TransferStatus::Cancelled;
             task.error = None;
@@ -409,6 +434,9 @@ impl TransferManager {
             }
             return Ok(());
         }
+        if !metadata.is_regular() {
+            return Ok(());
+        }
         let Some((destination, overwrite)) = self
             .resolve_destination(internal, destination, false)
             .await?
@@ -435,7 +463,11 @@ impl TransferManager {
             let _ = tokio::fs::remove_file(&temporary).await;
             return Err(error);
         }
-        self.commit_local(temporary, destination, overwrite).await
+        let commit_result = self.commit_local(&temporary, destination, overwrite).await;
+        if commit_result.is_err() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+        }
+        commit_result
     }
 
     async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -462,17 +494,17 @@ impl TransferManager {
                 .map_err(|e| e.to_string())?;
             let elapsed = last.elapsed();
             let current = self.snapshot(internal).bytes_transferred + count as u64;
-            let speed = if elapsed >= Duration::from_millis(250) {
-                (current - last_bytes) as f64 / elapsed.as_secs_f64()
-            } else {
-                -1.0
-            };
-            self.add_progress(internal, count as u64, speed);
-            if speed >= 0.0 {
+            if elapsed >= Duration::from_millis(250) {
+                let speed = (current - last_bytes) as f64 / elapsed.as_secs_f64();
+                self.add_progress(internal, count as u64, speed);
                 last = Instant::now();
                 last_bytes = current;
+            } else {
+                self.add_progress_in_memory(internal, count as u64);
             }
         }
+        let final_snapshot = self.snapshot(internal);
+        self.persist(&final_snapshot);
         writer.flush().await.map_err(|e| e.to_string())
     }
 
@@ -513,7 +545,6 @@ impl TransferManager {
         internal: &Arc<InternalTask>,
         destination_path: String,
     ) -> Result<ConflictResolution, String> {
-        self.mutate(internal, |task| task.status = TransferStatus::Conflict);
         let (sender, receiver) = oneshot::channel();
         let id = self.snapshot(internal).id;
         let prompt = {
@@ -532,6 +563,7 @@ impl TransferManager {
             state.queue.push_back(id);
             next_conflict(&mut state)
         };
+        self.mutate(internal, |task| task.status = TransferStatus::Conflict);
         if let Some(prompt) = prompt {
             self.emit_conflict(prompt);
         }
@@ -640,7 +672,7 @@ impl TransferManager {
 
     async fn commit_local(
         &self,
-        temporary: String,
+        temporary: &str,
         destination: String,
         overwrite: bool,
     ) -> Result<(), String> {
@@ -663,9 +695,19 @@ impl TransferManager {
             {
                 return Err(format!("不能用文件覆盖目录：{destination}"));
             }
-            tokio::fs::remove_file(&destination)
-                .await
-                .map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            {
+                let backup = format!("{}.{}.bak", destination, Uuid::new_v4());
+                tokio::fs::rename(&destination, &backup)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Err(error) = tokio::fs::rename(temporary, &destination).await {
+                    let _ = tokio::fs::rename(&backup, &destination).await;
+                    return Err(error.to_string());
+                }
+                let _ = tokio::fs::remove_file(&backup).await;
+                return Ok(());
+            }
         }
         tokio::fs::rename(temporary, destination)
             .await
@@ -722,6 +764,14 @@ impl TransferManager {
             task.clone()
         };
         self.persist(&task);
+    }
+    fn add_progress_in_memory(&self, internal: &Arc<InternalTask>, bytes: u64) {
+        if let Ok(mut task) = internal.task.lock() {
+            task.bytes_transferred = task
+                .bytes_transferred
+                .saturating_add(bytes)
+                .min(task.bytes_total);
+        }
     }
     fn add_progress(&self, internal: &Arc<InternalTask>, bytes: u64, speed: f64) {
         self.mutate(internal, |task| {
@@ -788,12 +838,18 @@ fn next_conflict(state: &mut ConflictState) -> Option<TransferConflict> {
 }
 
 fn validate_entry_name(value: &str, label: &str) -> Result<String, String> {
-    let value = value.trim();
+    #[cfg(windows)]
+    let has_disallowed_colon = value.contains(':');
+    #[cfg(not(windows))]
+    let has_disallowed_colon = false;
     if value.is_empty()
+        || value.trim().is_empty()
         || value == "."
         || value == ".."
         || value.contains('/')
         || value.contains('\\')
+        || value.contains('\0')
+        || has_disallowed_colon
     {
         return Err(format!("{label}名称无效"));
     }

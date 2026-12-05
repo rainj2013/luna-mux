@@ -74,7 +74,11 @@ impl TerminalScreen {
         // auxiliary screen is cheap — the pane renders from the raw bytes, which
         // are delivered whether or not this screen could follow them.
         let size = self.parser.screen().size();
+        let target_processed = self.processed.saturating_add(bytes.len() as u64);
         self.contained(size, (), |screen| screen.process_filtered(bytes));
+        if self.processed < target_processed {
+            self.processed = target_processed;
+        }
     }
 
     fn process_filtered(&mut self, bytes: &[u8]) {

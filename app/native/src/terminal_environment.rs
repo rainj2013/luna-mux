@@ -7,6 +7,7 @@ pub(crate) const COLOR_ENVIRONMENT: [(&str, &str); 4] = [
 ];
 
 // WSL's shell configuration is still selected by the distribution/user, not Luna.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const WSL_COLOR_SHELL: &str = "unset NO_COLOR; export TERM=xterm-256color COLORTERM=truecolor FORCE_COLOR=3 CLICOLOR=1 CLICOLOR_FORCE=1; exec \"${SHELL:-/bin/sh}\" -l";
 
 #[cfg(test)]

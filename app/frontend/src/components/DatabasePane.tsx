@@ -245,20 +245,26 @@ export function DatabasePane({ ref, onConfirm, visible, paneId = '', initialProf
           : t('database.permissionsSummaryConfirmEach')
   // A granted kind skips the per-statement dialog until the connection ends.
   const approveWrite = async (kind: DatabaseWriteKind, message: string): Promise<boolean> => writeGranted(kind) || await confirm(message)
-  // Read-only is a per-connection choice and is exclusive with write grants. MySQL and
-  // PostgreSQL only need the frontend gate, but SQLite carries the flag into the OS-level open
-  // mode, so a live SQLite runtime has to be rebuilt.
-  const applyReadOnly = async (next: boolean): Promise<void> => {
-    if (next === readOnly) return
+  // Read-only is enforced in the backend for every driver (SQLite open flags/query_only,
+  // MySQL read-only session, PostgreSQL default_transaction_read_only), so changing it on
+  // an active connection rebuilds the runtime cleanly.
+  const applyReadOnly = async (next: boolean): Promise<boolean> => {
+    if (next === readOnly) return true
     const profile = profiles.find((item) => item.id === profileId)
+    const rebuild = Boolean(ownedRuntime.current || runtimeId)
+    if (rebuild) {
+      await disconnect()
+      if (!mounted.current) return false
+    }
     setReadOnly(next)
     if (next) setWriteGrants({ dml: false, ddl: false })
     if (profile) await onProfileSelected?.(profile, next)
-    const rebuild = Boolean(runtimeId) && driver === 'sqlite'
+    if (rebuild && mounted.current) {
+      await connect(next, true)
+      if (!mounted.current || !ownedRuntime.current) return false
+    }
     showNotice(t(next ? rebuild ? 'database.readOnlyReconnected' : 'database.readOnlyNotice' : rebuild ? 'database.writeReconnected' : 'database.writeNotice'))
-    if (!rebuild) return
-    await disconnect()
-    if (mounted.current) await connect(next, true)
+    return true
   }
   const toggleWriteGrant = async (kind: DatabaseWriteKind): Promise<void> => {
     if (writeGranted(kind)) {
@@ -266,10 +272,13 @@ export function DatabasePane({ ref, onConfirm, visible, paneId = '', initialProf
       return
     }
     if (!await confirm(kind === 'dml' ? t('database.confirmGrantDml') : t('database.confirmGrantDdl'))) return
-    // A write grant only makes sense without read-only, so granting releases it. On SQLite that
-    // rebuilds the runtime, and the grant is applied after the rebuild so it is not revoked by it.
-    const reconnected = readOnly && Boolean(runtimeId) && driver === 'sqlite'
-    if (readOnly) await applyReadOnly(false)
+    // A write grant only makes sense without read-only, so granting releases it and
+    // rebuilds the live runtime before applying the session grant.
+    const reconnected = readOnly && Boolean(ownedRuntime.current || runtimeId)
+    if (readOnly) {
+      const ok = await applyReadOnly(false)
+      if (!ok || !mounted.current) return
+    }
     setWriteGrants((current) => ({ ...current, [kind]: true }))
     showNotice(kind === 'dml'
       ? t(reconnected ? 'database.grantDmlReconnected' : 'database.grantDmlNotice')
@@ -374,7 +383,7 @@ export function DatabasePane({ ref, onConfirm, visible, paneId = '', initialProf
   const exportResultSql = (): void => {
     const value = view === 'overview' ? tableResult : result
     if (!value?.columns.length || !value.rows.length) return
-    const targetTable = queryResultTarget(executedSql || sql)
+    const targetTable = view === 'overview' && selectedTable ? selectedTable : queryResultTarget(executedSql || sql)
     const text = databaseInsertSql(targetTable, value.columns, value.rows, driver)
     if (!text) return
     const defaultFileName = `${databaseFileBase(targetTable)}-result.sql`
@@ -546,7 +555,54 @@ export function DatabasePane({ ref, onConfirm, visible, paneId = '', initialProf
   const profileControls = Object.fromEntries(profiles.map((profile) => ['profile:' + profile.id, () => { if (!runtimeId) return pickProfile(profile.id) }]))
   const tableControls = Object.fromEntries(tables.map((table) => ['table:' + table, () => runAction(() => browseTable(table), true)]))
   controls.current = { sql: () => setSql, selectedTable: () => selectedTable, name: () => setName, path: () => setPath, host: () => setHost, port: () => setPort, username: () => setUsername, databaseName: () => setDatabaseName, driver: () => setDriver, sslEnabled: () => setSslEnabled, ...(runtimeId ? {} : { readOnly: () => runAction(() => applyReadOnly(true)) }), newColumnName: () => setNewColumnName, newColumnType: () => setNewColumnType, newIndexName: () => setNewIndexName, newIndexColumn: () => setNewIndexColumn, execute: () => runAction(execute, true), connect: () => connect(), disconnect: () => disconnect(), testConnection: () => testConnection(), saveProfile: () => saveProfile(), addColumn: () => runAction(addColumn, true), addIndex: () => runAction(addIndex, true), viewOverview: () => { if (runtimeId && selectedTable) return runAction(() => browseTable(selectedTable), true) }, viewQuery: () => { if (runtimeId) setView('query') }, viewStructure: () => { if (runtimeId && selectedTable) return runAction(showStructure, true) }, viewSettings: () => onManageConnections?.(), ...profileControls, ...tableControls, ...pageControls }
-  useEffect(() => { if (!paneId || managementOnly) return; void window.api.databasePaneUi.mount(paneId, mountId, true); const stop = window.api.databasePaneUi.onRequest((request: DatabasePaneUiRequest) => { if (request.paneId !== paneId || request.mountId !== mountId) return; void (async () => { try { if (request.action.action === 'snapshot') await window.api.databasePaneUi.respond(request.requestId, paneId, mountId, { value: snapshotRef.current() }); else if (request.action.action === 'fill') { const ref = request.action.ref; const value = request.action.value; if (ref === 'sql') setSql(value); else if (ref === 'selectedTable') { if (actionInFlight.current || connecting.current) throw new Error(t('database.working')); setSelectedTable(value); setTableResult(null); setTablePage(0); setStructureLoaded(''); setColumns([]); setIndexes([]); setForeignKeys([]) } else if (ref === 'name') setName(value); else if (ref === 'path') setPath(value); else if (ref === 'host') setHost(value); else if (ref === 'port') setPort(Number(value)); else if (ref === 'username') setUsername(value); else if (ref === 'databaseName') setDatabaseName(value); else if (ref === 'driver') setDriver(value as DatabaseDriver); else if (ref === 'sslEnabled') setSslEnabled(value === 'true'); else if (ref === 'readOnly') { if (runtimeId) throw new Error(t('database.readOnlyLocked')); await applyReadOnly(value === 'true') } else if (ref === 'newColumnName') setNewColumnName(value); else if (ref === 'newColumnType') setNewColumnType(value); else if (ref === 'newIndexName') setNewIndexName(value); else if (ref === 'newIndexColumn') setNewIndexColumn(value); else throw new Error('该控件不支持填写'); await window.api.databasePaneUi.respond(request.requestId, paneId, mountId, { value: { accepted: true, ref } }) } else { const action = controls.current[request.action.ref]; if (!action) throw new Error('未知或禁用的数据库窗格控件'); const value = await action(); await window.api.databasePaneUi.respond(request.requestId, paneId, mountId, { value: { accepted: true, ref: request.action.ref, result: value ?? null } }) } } catch (e) { await window.api.databasePaneUi.respond(request.requestId, paneId, mountId, { error: String(e) }) } })() }); return () => { stop(); void window.api.databasePaneUi.mount(paneId, mountId, false) } }, [paneId, mountId, managementOnly])
+  const fillHandlerRef = useRef<(ref: string, value: string) => Promise<void>>(async () => {})
+  fillHandlerRef.current = async (ref: string, value: string): Promise<void> => {
+    if (ref === 'sql') setSql(value)
+    else if (ref === 'selectedTable') {
+      if (actionInFlight.current || connecting.current) throw new Error(t('database.working'))
+      setSelectedTable(value); setTableResult(null); setTablePage(0); setStructureLoaded(''); setColumns([]); setIndexes([]); setForeignKeys([])
+    } else if (ref === 'name') setName(value)
+    else if (ref === 'path') setPath(value)
+    else if (ref === 'host') setHost(value)
+    else if (ref === 'port') setPort(Number(value))
+    else if (ref === 'username') setUsername(value)
+    else if (ref === 'databaseName') setDatabaseName(value)
+    else if (ref === 'driver') setDriver(value as DatabaseDriver)
+    else if (ref === 'sslEnabled') setSslEnabled(value === 'true')
+    else if (ref === 'readOnly') {
+      if (ownedRuntime.current) throw new Error(t('database.readOnlyLocked'))
+      await applyReadOnly(value === 'true')
+    } else if (ref === 'newColumnName') setNewColumnName(value)
+    else if (ref === 'newColumnType') setNewColumnType(value)
+    else if (ref === 'newIndexName') setNewIndexName(value)
+    else if (ref === 'newIndexColumn') setNewIndexColumn(value)
+    else throw new Error('该控件不支持填写')
+  }
+  useEffect(() => {
+    if (!paneId || managementOnly) return
+    void window.api.databasePaneUi.mount(paneId, mountId, true).catch(() => {})
+    const stop = window.api.databasePaneUi.onRequest((request: DatabasePaneUiRequest) => {
+      if (request.paneId !== paneId || request.mountId !== mountId) return
+      void (async () => {
+        try {
+          if (request.action.action === 'snapshot') {
+            await window.api.databasePaneUi.respond(request.requestId, paneId, mountId, { value: snapshotRef.current() })
+          } else if (request.action.action === 'fill') {
+            await fillHandlerRef.current(request.action.ref, request.action.value)
+            await window.api.databasePaneUi.respond(request.requestId, paneId, mountId, { value: { accepted: true, ref: request.action.ref } })
+          } else {
+            const action = controls.current[request.action.ref]
+            if (!action) throw new Error('未知或禁用的数据库窗格控件')
+            const value = await action()
+            await window.api.databasePaneUi.respond(request.requestId, paneId, mountId, { value: { accepted: true, ref: request.action.ref, result: value ?? null } })
+          }
+        } catch (e) {
+          await window.api.databasePaneUi.respond(request.requestId, paneId, mountId, { error: String(e) }).catch(() => {})
+        }
+      })()
+    })
+    return () => { stop(); void window.api.databasePaneUi.mount(paneId, mountId, false).catch(() => {}) }
+  }, [paneId, mountId, managementOnly])
   const selectProfile = (id: string): void => { setPassword(''); setPasswordEdited(false); setPasswordVisible(false); setCredentialSaveFailed(false); setProfileId(id); const p = profiles.find((item) => item.id === id); if (!p) return; setName(p.name); setGroupName(p.groupName); setPath(p.driver === 'sqlite' ? p.host : ''); setDriver(p.driver); setHost(p.driver === 'sqlite' ? '127.0.0.1' : p.host); setPort(p.port || (p.driver === 'postgresql' ? 5432 : 3306)); setUsername(p.username); setDatabaseName(p.databaseName); setSslEnabled(p.sslEnabled) }
   // A write grant belongs to one connection, so it lives until the connection is dropped.
   const disconnect = async (): Promise<void> => { if (runtimeId) await window.api.databaseRuntimes.disconnect(runtimeId); ownedRuntime.current = ''; setRuntimeId(''); setPermissionsOpen(false); setWriteGrants({ dml: false, ddl: false }); setTables([]); setColumnsByTable({}); setResult(null); setTableResult(null); setTablePage(0); setStructureLoaded(''); setSelectedTable(''); setTableSidebarCollapsed(false); setView('overview'); onConnectionStateChange?.('disconnected') }

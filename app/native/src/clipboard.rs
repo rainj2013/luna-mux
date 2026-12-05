@@ -1,9 +1,11 @@
 use std::path::Path;
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const IMAGE_FILE_EXTENSIONS: &[&str] = &[
     "avif", "bmp", "gif", "ico", "jpeg", "jpg", "png", "tif", "tiff", "webp",
 ];
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn is_image_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())

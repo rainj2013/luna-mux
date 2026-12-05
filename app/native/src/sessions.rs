@@ -25,7 +25,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
     net::TcpStream,
-    sync::{Mutex, Notify, mpsc, oneshot},
+    sync::{Mutex, mpsc, oneshot},
 };
 use uuid::Uuid;
 
@@ -114,17 +114,24 @@ case "$mode" in
     MAX_BODY=1048576
     [ "${#body}" -le "$MAX_BODY" ] || exit 2
     if command -v curl >/dev/null 2>&1; then
+      umask 077
+      curl_cfg="$helper_dir/.curl-hook-$$.cfg"
+      trap 'rm -f "$curl_cfg"' EXIT HUP INT TERM
+      printf 'header = "Authorization: Bearer %s"\n' "$token" >"$curl_cfg"
       if printf '%s' "$body" | curl --silent --show-error --fail --max-time 5 \
-          -H "Authorization: Bearer $token" \
+          -K "$curl_cfg" \
           -H 'Content-Type: application/json' \
           --data-binary @- "$endpoint" >/dev/null; then
+        rm -f "$curl_cfg"
         log "hook transport=curl success"
         exit 0
       fi
+      rm -f "$curl_cfg"
       log "hook transport=curl failed"
     fi
     if command -v wget >/dev/null 2>&1; then
-      tmp="${TMPDIR:-/tmp}/luna-mux-hook.$$"
+      umask 077
+      tmp="$helper_dir/.luna-mux-hook.$$"
       trap 'rm -f "$tmp"' EXIT HUP INT TERM
       printf '%s' "$body" >"$tmp"
       if wget -q -O /dev/null --timeout=5 \
@@ -164,12 +171,17 @@ case "$mode" in
     adapter=${LUNA_MUX_AGENT_ADAPTER:-agy}
     process_id=${LUNA_MUX_AGENT_PROCESS_ID:-}
     if command -v curl >/dev/null 2>&1; then
+      umask 077
+      curl_cfg="$helper_dir/.curl-agy-hook-$$.cfg"
+      trap 'rm -f "$curl_cfg"' EXIT HUP INT TERM
+      printf 'header = "Authorization: Bearer %s"\n' "$token" >"$curl_cfg"
       if resp=$(printf '%s' "$body" | curl --silent --show-error --fail --max-time 25 \
-          -H "Authorization: Bearer $token" \
+          -K "$curl_cfg" \
           -H "X-Luna-Mux-Agent-Adapter: $adapter" \
           -H "X-Luna-Mux-Agent-Process-Id: $process_id" \
           -H 'Content-Type: application/json' \
           --data-binary @- "$endpoint" 2>/dev/null); then
+        rm -f "$curl_cfg"
         if [ -n "$resp" ]; then
           printf '%s\n' "$resp"
         else
@@ -177,10 +189,12 @@ case "$mode" in
         fi
         exit 0
       fi
+      rm -f "$curl_cfg"
       log "agy-hook transport=curl failed"
     fi
     if command -v wget >/dev/null 2>&1; then
-      tmp="${TMPDIR:-/tmp}/luna-mux-agy-hook.$$"
+      umask 077
+      tmp="$helper_dir/.luna-mux-agy-hook.$$"
       trap 'rm -f "$tmp"' EXIT HUP INT TERM
       printf '%s' "$body" >"$tmp"
       if resp=$(wget -q -O - --timeout=25 \
@@ -212,27 +226,28 @@ case "$mode" in
       log "luna-mcp missing_credentials"
       exit 2
     fi
+    export LUNA_MUX_BRIDGE_PREAMBLE="LUNA_MUX_LUNA_MCP_V1 $token"
     if command -v socat >/dev/null 2>&1; then
       log "luna-mcp transport=socat port=$port"
-      exec sh -c '{ printf "%s\n" "$1"; cat; } | socat - TCP:127.0.0.1:"$2"' \
-        sh "LUNA_MUX_LUNA_MCP_V1 $token" "$port"
+      exec sh -c '{ printf "%s\n" "$LUNA_MUX_BRIDGE_PREAMBLE"; cat; } | socat - TCP:127.0.0.1:"$1"' \
+        sh "$port"
     fi
     for nc in nc ncat; do
       if command -v "$nc" >/dev/null 2>&1; then
         log "luna-mcp transport=$nc port=$port"
-        exec sh -c '{ printf "%s\n" "$1"; cat; } | "$3" 127.0.0.1 "$2"' \
-          sh "LUNA_MUX_LUNA_MCP_V1 $token" "$port" "$nc"
+        exec sh -c '{ printf "%s\n" "$LUNA_MUX_BRIDGE_PREAMBLE"; cat; } | "$2" 127.0.0.1 "$1"' \
+          sh "$port" "$nc"
       fi
     done
     if command -v bash >/dev/null 2>&1; then
       log "luna-mcp transport=bash-dev-tcp port=$port"
       exec bash -c '
-        exec 3<>/dev/tcp/127.0.0.1/$2 || exit 3
-        printf "%s\n" "$1" >&3
+        exec 3<>/dev/tcp/127.0.0.1/$1 || exit 3
+        printf "%s\n" "$LUNA_MUX_BRIDGE_PREAMBLE" >&3
         { cat >&3; } &
         cat <&3
         wait
-      ' bash "LUNA_MUX_LUNA_MCP_V1 $token" "$port"
+      ' bash "$port"
     fi
     log "luna-mcp no_tcp_transport"
     exit 3
@@ -257,17 +272,18 @@ case "$mode" in
       log "browser missing_credentials port_set=$([ -n "$port" ] && printf yes || printf no) token_set=$([ -n "$token" ] && printf yes || printf no)"
       exit 2
     fi
+    export LUNA_MUX_BRIDGE_PREAMBLE="LUNA_MUX_BROWSER_MCP_V1 $token"
     # nc variants and socat preserve stdin/stdout as a transparent stream.
     if command -v socat >/dev/null 2>&1; then
       log "browser transport=socat port=$port"
-      exec sh -c '{ printf "%s\n" "$1"; cat; } | socat - TCP:127.0.0.1:"$2"' \
-        sh "LUNA_MUX_BROWSER_MCP_V1 $token" "$port"
+      exec sh -c '{ printf "%s\n" "$LUNA_MUX_BRIDGE_PREAMBLE"; cat; } | socat - TCP:127.0.0.1:"$1"' \
+        sh "$port"
     fi
     for nc in nc ncat; do
       if command -v "$nc" >/dev/null 2>&1; then
         log "browser transport=$nc port=$port"
-        exec sh -c '{ printf "%s\n" "$1"; cat; } | "$3" 127.0.0.1 "$2"' \
-          sh "LUNA_MUX_BROWSER_MCP_V1 $token" "$port" "$nc"
+        exec sh -c '{ printf "%s\n" "$LUNA_MUX_BRIDGE_PREAMBLE"; cat; } | "$2" 127.0.0.1 "$1"' \
+          sh "$port" "$nc"
       fi
     done
     # Bash's /dev/tcp is the last no-install fallback.  It is intentionally
@@ -275,12 +291,12 @@ case "$mode" in
     if command -v bash >/dev/null 2>&1; then
       log "browser transport=bash-dev-tcp port=$port"
       exec bash -c '
-        exec 3<>/dev/tcp/127.0.0.1/$2 || exit 3
-        printf "%s\n" "$1" >&3
+        exec 3<>/dev/tcp/127.0.0.1/$1 || exit 3
+        printf "%s\n" "$LUNA_MUX_BRIDGE_PREAMBLE" >&3
         { cat >&3; } &
         cat <&3
         wait
-      ' bash "LUNA_MUX_BROWSER_MCP_V1 $token" "$port"
+      ' bash "$port"
     fi
     log "browser no_tcp_transport"
     exit 3
@@ -424,8 +440,7 @@ pub struct ActiveSession {
     remote_home: Mutex<Option<String>>,
     remote_agent_runtime_dir: Mutex<Option<String>>,
     remote_list_mode: AtomicU8,
-    paused: AtomicBool,
-    resume: Notify,
+    paused_tx: tokio::sync::watch::Sender<bool>,
     closing: AtomicBool,
 }
 
@@ -544,6 +559,7 @@ impl SessionManager {
             status: SessionStatus::Connecting,
             error: None,
         };
+        let (paused_tx, _) = tokio::sync::watch::channel(false);
         let active = Arc::new(ActiveSession {
             summary: RwLock::new(summary.clone()),
             bookmark,
@@ -555,8 +571,7 @@ impl SessionManager {
             remote_home: Mutex::new(None),
             remote_agent_runtime_dir: Mutex::new(None),
             remote_list_mode: AtomicU8::new(REMOTE_LIST_MODE_UNKNOWN),
-            paused: AtomicBool::new(false),
-            resume: Notify::new(),
+            paused_tx,
             closing: AtomicBool::new(false),
         });
         self.sessions
@@ -567,7 +582,19 @@ impl SessionManager {
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
             if let Err(error) = manager.establish(active.clone(), input).await {
-                manager.fail(&active, error.to_string());
+                if let Some(handle) = active.handle.lock().await.take() {
+                    let _ = handle
+                        .disconnect(Disconnect::ByApplication, "", "English")
+                        .await;
+                }
+                if let Some(jump) = active.jump_handle.lock().await.take() {
+                    let _ = jump
+                        .disconnect(Disconnect::ByApplication, "", "English")
+                        .await;
+                }
+                if !active.closing.load(Ordering::Acquire) {
+                    manager.fail(&active, error.to_string());
+                }
             }
         });
         Ok(summary)
@@ -599,13 +626,28 @@ impl SessionManager {
                 .jump_credential
                 .clone()
                 .or_else(|| self.db.get_credential(&jump.id));
-            let mut jump_handle = self
-                .open_connection(&active.summary().id, &jump, None)
-                .await
-                .context("跳板机连接失败")?;
+            let mut jump_handle = tokio::time::timeout(
+                Duration::from_secs(20),
+                self.open_connection(&active.summary().id, &jump, None),
+            )
+            .await
+            .map_err(|_| anyhow!("跳板机连接超时"))?
+            .context("跳板机连接失败")?;
+            if active.closing.load(Ordering::Acquire) {
+                let _ = jump_handle
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+                return Ok(());
+            }
             self.authenticate(&mut jump_handle, &jump, jump_credential.as_deref())
                 .await
                 .context("跳板机认证失败")?;
+            if active.closing.load(Ordering::Acquire) {
+                let _ = jump_handle
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+                return Ok(());
+            }
             if input.remember_jump_credential {
                 if let Some(secret) = &input.jump_credential {
                     self.db
@@ -621,7 +663,21 @@ impl SessionManager {
                     0,
                 )
                 .await?;
+            if active.closing.load(Ordering::Acquire) {
+                let _ = jump_handle
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+                return Ok(());
+            }
             *active.jump_handle.lock().await = Some(jump_handle);
+            if active.closing.load(Ordering::Acquire) {
+                if let Some(jump) = active.jump_handle.lock().await.take() {
+                    let _ = jump
+                        .disconnect(Disconnect::ByApplication, "", "English")
+                        .await;
+                }
+                return Ok(());
+            }
             Box::pin(channel.into_stream())
         } else {
             let stream = tokio::time::timeout(
@@ -636,6 +692,14 @@ impl SessionManager {
             stream.set_nodelay(true)?;
             Box::pin(stream)
         };
+        if active.closing.load(Ordering::Acquire) {
+            if let Some(jump) = active.jump_handle.lock().await.take() {
+                let _ = jump
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+            }
+            return Ok(());
+        }
         let credential = input
             .credential
             .clone()
@@ -643,8 +707,30 @@ impl SessionManager {
         let mut handle = self
             .open_connection(&active.summary().id, &active.bookmark, Some(transport))
             .await?;
+        if active.closing.load(Ordering::Acquire) {
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "", "English")
+                .await;
+            if let Some(jump) = active.jump_handle.lock().await.take() {
+                let _ = jump
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+            }
+            return Ok(());
+        }
         self.authenticate(&mut handle, &active.bookmark, credential.as_deref())
             .await?;
+        if active.closing.load(Ordering::Acquire) {
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "", "English")
+                .await;
+            if let Some(jump) = active.jump_handle.lock().await.take() {
+                let _ = jump
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+            }
+            return Ok(());
+        }
         if input.remember_credential {
             if let Some(secret) = &input.credential {
                 self.db
@@ -654,6 +740,18 @@ impl SessionManager {
         }
         let channel = handle.channel_open_session().await?;
         let mut shell = active.shell.lock().await;
+        if active.closing.load(Ordering::Acquire) {
+            drop(shell);
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "", "English")
+                .await;
+            if let Some(jump) = active.jump_handle.lock().await.take() {
+                let _ = jump
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+            }
+            return Ok(());
+        }
         let (cols, rows) = *active
             .terminal_size
             .lock()
@@ -667,6 +765,18 @@ impl SessionManager {
             channel.set_env(false, name, value).await?;
         }
         channel.request_shell(true).await?;
+        if active.closing.load(Ordering::Acquire) {
+            drop(shell);
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "", "English")
+                .await;
+            if let Some(jump) = active.jump_handle.lock().await.take() {
+                let _ = jump
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+            }
+            return Ok(());
+        }
         let (reader, writer) = channel.split();
         *active.handle.lock().await = Some(handle);
         *shell = Some(writer);
@@ -689,11 +799,16 @@ impl SessionManager {
         bookmark: &Bookmark,
         stream: Option<Transport>,
     ) -> anyhow::Result<client::Handle<ClientHandler>> {
+        let keepalive_interval = bookmark
+            .keepalive_enabled
+            .then(|| Duration::from_secs(bookmark.keepalive_interval_seconds as u64));
+        let inactivity_timeout = keepalive_interval.map(|interval| {
+            let multiplier = (bookmark.keepalive_count_max as u64).saturating_add(1).max(2);
+            interval.saturating_mul(multiplier as u32)
+        });
         let config = client::Config {
-            inactivity_timeout: Some(Duration::from_secs(20)),
-            keepalive_interval: bookmark
-                .keepalive_enabled
-                .then(|| Duration::from_secs(bookmark.keepalive_interval_seconds as u64)),
+            inactivity_timeout,
+            keepalive_interval,
             keepalive_max: bookmark.keepalive_count_max as usize,
             nodelay: true,
             ..Default::default()
@@ -743,8 +858,15 @@ impl SessionManager {
                 if bookmark.private_key_path.is_empty() {
                     return Err(anyhow!("连接未配置私钥文件"));
                 }
-                let key = keys::load_secret_key(&bookmark.private_key_path, credential)
-                    .map_err(|error| anyhow!(error.to_string()))?;
+                let key_path = bookmark.private_key_path.clone();
+                let passphrase = credential.map(str::to_string);
+                let key = tokio::task::spawn_blocking(move || {
+                    keys::load_secret_key(&key_path, passphrase.as_deref())
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                .map_err(|error| anyhow!(error.to_string()))?
+                .map_err(|error| anyhow!(error))?;
                 let hash = handle.best_supported_rsa_hash().await?.flatten();
                 handle
                     .authenticate_publickey(
@@ -772,19 +894,29 @@ impl SessionManager {
         let mut response = handle
             .authenticate_keyboard_interactive_start(username, None)
             .await?;
-        loop {
+        for _ in 0..8 {
             match response {
                 client::KeyboardInteractiveAuthResponse::Success => return Ok(true),
                 client::KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
                 client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
                     response = handle
                         .authenticate_keyboard_interactive_respond(
-                            prompts.into_iter().map(|_| secret.to_string()).collect(),
+                            prompts
+                                .into_iter()
+                                .map(|prompt| {
+                                    if prompt.echo {
+                                        String::new()
+                                    } else {
+                                        secret.to_string()
+                                    }
+                                })
+                                .collect(),
                         )
                         .await?;
                 }
             }
         }
+        Ok(false)
     }
 
     #[cfg(unix)]
@@ -869,9 +1001,12 @@ impl SessionManager {
     ) {
         let mut decoder = Utf8Decoder::default();
         let session_id = active.summary().id;
+        let mut paused_rx = active.paused_tx.subscribe();
         while let Some(message) = reader.wait().await {
-            while active.paused.load(Ordering::Acquire) && !active.closing.load(Ordering::Acquire) {
-                active.resume.notified().await;
+            while *paused_rx.borrow_and_update() && !active.closing.load(Ordering::Acquire) {
+                if paused_rx.changed().await.is_err() {
+                    break;
+                }
             }
             let mut should_break = false;
             let mut batch = String::new();
@@ -919,12 +1054,28 @@ impl SessionManager {
                     "Unable to clean remote Agent Runtime after SSH shell exit {session_id}: {error}"
                 );
             }
+            let _shell = active.shell.lock().await.take();
+            let handle = active.handle.lock().await.take();
+            let jump_handle = active.jump_handle.lock().await.take();
+            let _sftp = active.sftp.lock().await.take();
+            if let Some(handle) = handle.as_ref() {
+                let _ = handle
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+            }
+            if let Some(handle) = jump_handle.as_ref() {
+                let _ = handle
+                    .disconnect(Disconnect::ByApplication, "", "English")
+                    .await;
+            }
+            if let Ok(mut routes) = self.forwarded_routes.lock() {
+                routes.retain(|(sid, _), _| sid != &session_id);
+            }
             active.set_summary(SessionStatus::Disconnected, None);
             self.emit(AppEvent::Session(active.summary()));
-            self.sessions
-                .write()
-                .expect("sessions lock")
-                .remove(&session_id);
+            if let Ok(mut sessions) = self.sessions.write() {
+                sessions.remove(&session_id);
+            }
         }
     }
 
@@ -967,16 +1118,18 @@ impl SessionManager {
     }
     pub fn flow(&self, id: &str, paused: bool) -> Result<(), String> {
         let active = self.get(id)?;
-        active.paused.store(paused, Ordering::Release);
-        if !paused {
-            active.resume.notify_waiters();
-        }
+        active.paused_tx.send_replace(paused);
         Ok(())
     }
     pub async fn disconnect(&self, id: &str) -> Result<(), String> {
         let active = self.get(id)?;
-        active.closing.store(true, Ordering::Release);
-        active.resume.notify_waiters();
+        let already_closing = active.closing.swap(true, Ordering::AcqRel);
+        active.paused_tx.send_replace(false);
+        if let Ok(mut decisions) = self.decisions.lock()
+            && let Some(send) = decisions.remove(id)
+        {
+            let _ = send.send(false);
+        }
         if let Err(error) = self.cleanup_remote_agent_runtime(&active).await {
             eprintln!("Unable to clean remote Agent Runtime for SSH session {id}: {error}");
         }
@@ -1000,8 +1153,10 @@ impl SessionManager {
         if let Ok(mut routes) = self.forwarded_routes.lock() {
             routes.retain(|(session_id, _), _| session_id != id);
         }
-        active.set_summary(SessionStatus::Disconnected, None);
-        self.emit(AppEvent::Session(active.summary()));
+        if !already_closing {
+            active.set_summary(SessionStatus::Disconnected, None);
+            self.emit(AppEvent::Session(active.summary()));
+        }
         self.sessions
             .write()
             .map_err(|_| "会话状态锁已损坏")?
@@ -1406,10 +1561,19 @@ impl SessionManager {
                 .await
                 .map_err(|error| error.to_string())?
             {
-                sftp.create_dir(directory)
+                sftp.create_dir(directory.clone())
                     .await
                     .map_err(|error| error.to_string())?;
             }
+            let _ = sftp
+                .set_metadata(
+                    directory,
+                    russh_sftp::protocol::FileAttributes {
+                        permissions: Some(0o700),
+                        ..Default::default()
+                    },
+                )
+                .await;
         }
         Ok(runtime_root)
     }
@@ -1946,10 +2110,21 @@ impl SessionManager {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let mut data = vec![0; length];
-        file.read_exact(&mut data)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut data = Vec::with_capacity(length);
+        let mut remaining = length;
+        let mut chunk = [0_u8; 8192];
+        while remaining > 0 {
+            let to_read = remaining.min(chunk.len());
+            let n = file
+                .read(&mut chunk[..to_read])
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&chunk[..n]);
+            remaining -= n;
+        }
         let sample = &data[..data.len().min(8192)];
         let controls = sample
             .iter()
@@ -2140,26 +2315,38 @@ pub(crate) struct Utf8Decoder {
 impl Utf8Decoder {
     pub(crate) fn push(&mut self, data: &[u8]) -> String {
         self.pending.extend_from_slice(data);
-        match std::str::from_utf8(&self.pending) {
-            Ok(text) => {
-                let value = text.to_string();
-                self.pending.clear();
-                value
-            }
-            Err(error) => {
-                let valid = error.valid_up_to();
-                if error.error_len().is_none() {
-                    let tail = self.pending.split_off(valid);
-                    let value = String::from_utf8_lossy(&self.pending).into_owned();
-                    self.pending = tail;
-                    value
-                } else {
-                    let value = String::from_utf8_lossy(&self.pending).into_owned();
-                    self.pending.clear();
-                    value
+        let mut output = String::new();
+        let mut offset = 0;
+        while offset < self.pending.len() {
+            match std::str::from_utf8(&self.pending[offset..]) {
+                Ok(text) => {
+                    output.push_str(text);
+                    offset = self.pending.len();
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        if let Ok(text) =
+                            std::str::from_utf8(&self.pending[offset..offset + valid])
+                        {
+                            output.push_str(text);
+                        }
+                        offset += valid;
+                    }
+                    if let Some(error_len) = error.error_len() {
+                        output.push('\u{fffd}');
+                        offset += error_len;
+                    } else {
+                        break;
+                    }
                 }
             }
         }
+        if offset > 0 {
+            self.pending.drain(..offset);
+        }
+        output
     }
     pub(crate) fn finish(self) -> String {
         String::from_utf8_lossy(&self.pending).into_owned()

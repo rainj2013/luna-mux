@@ -18,6 +18,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
@@ -39,6 +41,7 @@ const RUNTIME_EXIT_HOOK_GRACE_PERIOD: Duration = Duration::from_secs(2);
 const AGENT_ADAPTER_HEADER: &str = "x-luna-mux-agent-adapter";
 const AGENT_PROCESS_ID_HEADER: &str = "x-luna-mux-agent-process-id";
 const HOOK_AUTH_FILE_EXTENSION: &str = "json";
+const HOOK_AUTH_MAX_AGE_SECS: i64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -46,10 +49,14 @@ enum PersistedHookAuthorization {
     Agent {
         token: String,
         context: TerminalManagedAgentContext,
+        #[serde(default)]
+        created_at: Option<i64>,
     },
     Bootstrap {
         token: String,
         context: TerminalRuntimeContext,
+        #[serde(default)]
+        created_at: Option<i64>,
     },
 }
 
@@ -66,6 +73,23 @@ impl PersistedHookAuthorization {
             Self::Bootstrap { context, .. } => &context.runtime_id,
         }
     }
+
+    fn is_expired(&self, now_epoch_secs: i64) -> bool {
+        let Some(created_at) = (match self {
+            Self::Agent { created_at, .. } | Self::Bootstrap { created_at, .. } => *created_at,
+        }) else {
+            return false;
+        };
+        now_epoch_secs.saturating_sub(created_at) > HOOK_AUTH_MAX_AGE_SECS
+    }
+}
+
+fn hook_auth_file_path(directory: &std::path::Path, token: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    directory.join(format!("{hex}.{HOOK_AUTH_FILE_EXTENSION}"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,6 +166,7 @@ pub struct AgentHookService {
     event_sink: RwLock<Option<AgentEventSink>>,
     browser_ensure: RwLock<Option<BrowserEnsure>>,
     persistence_root: Option<PathBuf>,
+    cancellation: CancellationToken,
 }
 
 impl AgentHookService {
@@ -168,6 +193,7 @@ impl AgentHookService {
             event_sink: RwLock::new(None),
             browser_ensure: RwLock::new(None),
             persistence_root,
+            cancellation: CancellationToken::new(),
         });
         service.restore_persisted_authorizations();
         service
@@ -186,6 +212,7 @@ impl AgentHookService {
             .map_err(|_| "Agent Hook 地址锁已损坏")? =
             format!("http://127.0.0.1:{}/v1/hooks", address.port());
         let service = self.clone();
+        let cancel = self.cancellation.clone();
         tauri::async_runtime::spawn(async move {
             let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
                 return;
@@ -193,17 +220,29 @@ impl AgentHookService {
             let app = Router::new()
                 .route("/v1/hooks", post(receive_hook))
                 .with_state(service);
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(cancel.cancelled_owned())
+                .await;
         });
         Ok(())
     }
 
+    pub fn shutdown(&self) {
+        self.cancellation.cancel();
+    }
+
     pub fn set_event_sink(&self, sink: AgentEventSink) {
-        *self.event_sink.write().expect("agent event sink lock") = Some(sink);
+        *self
+            .event_sink
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 
     pub fn set_browser_ensure(&self, ensure: BrowserEnsure) {
-        *self.browser_ensure.write().expect("browser ensure lock") = Some(ensure);
+        *self
+            .browser_ensure
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ensure);
     }
 
     async fn ensure_browser(&self, mux_session_id: &str) -> Result<(), String> {
@@ -225,6 +264,7 @@ impl AgentHookService {
         self.persist_authorization(PersistedHookAuthorization::Agent {
             token: token.clone(),
             context,
+            created_at: Some(chrono::Utc::now().timestamp()),
         });
         Ok(token)
     }
@@ -238,6 +278,7 @@ impl AgentHookService {
         self.persist_authorization(PersistedHookAuthorization::Bootstrap {
             token: token.clone(),
             context,
+            created_at: Some(chrono::Utc::now().timestamp()),
         });
         Ok(token)
     }
@@ -324,19 +365,10 @@ impl AgentHookService {
             return;
         };
         let result = (|| -> Result<(), String> {
-            fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-            let path = directory.join(format!(
-                "{}.{}",
-                authorization.token(),
-                HOOK_AUTH_FILE_EXTENSION
-            ));
+            crate::runtime_env::create_private_dir_all(directory)?;
+            let path = hook_auth_file_path(directory, authorization.token());
             let contents = serde_json::to_vec(&authorization).map_err(|error| error.to_string())?;
-            fs::write(&path, contents).map_err(|error| error.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            }
+            crate::runtime_env::write_private_file(&path, &contents)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -351,6 +383,7 @@ impl AgentHookService {
         let Ok(entries) = fs::read_dir(directory) else {
             return;
         };
+        let now = chrono::Utc::now().timestamp();
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|value| value.to_str()) != Some(HOOK_AUTH_FILE_EXTENSION) {
@@ -361,15 +394,20 @@ impl AgentHookService {
             };
             let Ok(authorization) = serde_json::from_slice::<PersistedHookAuthorization>(&contents)
             else {
+                let _ = fs::remove_file(&path);
                 continue;
             };
+            if authorization.is_expired(now) {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
             match authorization {
-                PersistedHookAuthorization::Agent { token, context } => {
+                PersistedHookAuthorization::Agent { token, context, .. } => {
                     if let Ok(mut agents) = self.agents.write() {
                         agents.insert(token, context);
                     }
                 }
-                PersistedHookAuthorization::Bootstrap { token, context } => {
+                PersistedHookAuthorization::Bootstrap { token, context, .. } => {
                     if let Ok(mut tokens) = self.bootstrap_tokens.write() {
                         tokens.insert(token, context);
                     }
@@ -382,8 +420,11 @@ impl AgentHookService {
         let Some(directory) = self.persistence_root.as_deref() else {
             return;
         };
-        let path = directory.join(format!("{token}.{HOOK_AUTH_FILE_EXTENSION}"));
-        let _ = fs::remove_file(path);
+        let hashed_path = hook_auth_file_path(directory, token);
+        let _ = fs::remove_file(hashed_path);
+        // Clean up any legacy pre-hash file name.
+        let legacy_path = directory.join(format!("{token}.{HOOK_AUTH_FILE_EXTENSION}"));
+        let _ = fs::remove_file(legacy_path);
     }
 
     fn prune_persisted_authorizations(&self, runtime_id: &str) {
@@ -1089,7 +1130,10 @@ async fn receive_hook(
                 // and the structured-hook marker persist until AgentProcessExit so
                 // a still-running agent is never reclassified as a terminal
                 // heuristic (which would surface a second, duplicate agent).
-                if let Ok(mut agents) = service.agents.write() {
+                if token_key != token
+                    && !token_key.contains(":process:")
+                    && let Ok(mut agents) = service.agents.write()
+                {
                     agents.remove(&token_key);
                 }
                 if let Some(session_id) = event.agent_session_id.as_deref() {
@@ -1388,13 +1432,37 @@ pub fn try_run_hook_forwarder(args: &[String]) -> Option<i32> {
         }
         return Some(0);
     };
+    if !crate::runtime_env::is_loopback_http_endpoint(&endpoint) {
+        if let Some(event_name) = agy_event.as_deref() {
+            println!("{}", agy_default_hook_output(Some(event_name)));
+            return Some(0);
+        }
+        return Some(2);
+    }
+    let stdin_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdin_done_watchdog = stdin_done.clone();
+    let watchdog_agy_event = agy_event.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        if !stdin_done_watchdog.load(std::sync::atomic::Ordering::Acquire) {
+            if let Some(event_name) = watchdog_agy_event.as_deref() {
+                println!("{}", agy_default_hook_output(Some(event_name)));
+                std::process::exit(0);
+            }
+            std::process::exit(2);
+        }
+    });
     let mut limited = std::io::stdin().take((MAX_HOOK_BYTES + 1) as u64);
     let mut payload = match serde_json::Deserializer::from_reader(&mut limited)
         .into_iter::<Value>()
         .next()
     {
-        Some(Ok(payload)) => payload,
+        Some(Ok(payload)) => {
+            stdin_done.store(true, std::sync::atomic::Ordering::Release);
+            payload
+        }
         _ => {
+            stdin_done.store(true, std::sync::atomic::Ordering::Release);
             if let Some(event_name) = agy_event.as_deref() {
                 println!("{}", agy_default_hook_output(Some(event_name)));
                 return Some(0);
@@ -1478,7 +1546,7 @@ pub fn try_run_hook_forwarder(args: &[String]) -> Option<i32> {
             || response.get("decision").is_some()
             || response.get("injectSteps").is_some()
             || (is_agy && response.is_object());
-        Ok::<_, reqwest::Error>(has_hook_output.then_some(response))
+        Ok::<_, String>(has_hook_output.then_some(response))
     });
     Some(match result {
         Ok(Some(response)) => {
@@ -1589,9 +1657,9 @@ async fn forward_hook_request(
     process_id: &str,
     input: &[u8],
     total_timeout: Duration,
-) -> Result<Value, reqwest::Error> {
+) -> Result<Value, String> {
     let deadline = tokio::time::Instant::now() + total_timeout;
-    let mut last_error = None;
+    let mut last_error: Option<String> = None;
     for attempt in 1..=HOOK_FORWARD_ATTEMPTS {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -1619,17 +1687,17 @@ async fn forward_hook_request(
             Err(error)
                 if attempt < HOOK_FORWARD_ATTEMPTS && retryable_hook_forward_error(&error) =>
             {
-                last_error = Some(error);
+                last_error = Some(error.to_string());
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
                 tokio::time::sleep(HOOK_FORWARD_RETRY_DELAY.min(remaining)).await;
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.to_string()),
         }
     }
-    Err(last_error.expect("hook forwarding attempted at least once"))
+    Err(last_error.unwrap_or_else(|| "hook forwarding timed out".to_string()))
 }
 
 fn retryable_hook_forward_error(error: &reqwest::Error) -> bool {
@@ -1841,8 +1909,9 @@ mod tests {
         };
         let service = AgentHookService::with_persistence_root(Some(directory.clone()));
         let token = service.issue_bootstrap_token(context.clone()).unwrap();
-        let token_path = directory.join(format!("{token}.{HOOK_AUTH_FILE_EXTENSION}"));
+        let token_path = hook_auth_file_path(&directory, &token);
         assert!(token_path.is_file());
+        assert!(!token_path.to_string_lossy().contains(&token));
 
         let restarted = AgentHookService::with_persistence_root(Some(directory.clone()));
         assert_eq!(

@@ -64,5 +64,7 @@ test('query result targets come from simple FROM clauses with a neutral fallback
   assert.equal(queryResultTarget('select id from users where id > 1'), 'users')
   assert.equal(queryResultTarget('select * from app.users'), 'users')
   assert.equal(queryResultTarget('/* from ignored */ select 1'), 'query_result')
+  assert.equal(queryResultTarget("select 'hello from world'"), 'query_result')
+  assert.equal(queryResultTarget('select * from users join orders on users.id = orders.user_id'), 'query_result')
   assert.equal(queryResultTarget('select 1'), 'query_result')
 })

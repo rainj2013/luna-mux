@@ -79,6 +79,10 @@ impl Database {
         if !metadata.is_file() {
             return Err("Luna Remote 数据源必须是普通数据库文件".into());
         }
+        const MAX_LUNA_REMOTE_DB_BYTES: u64 = 50 * 1024 * 1024;
+        if metadata.len() > MAX_LUNA_REMOTE_DB_BYTES {
+            return Err("Luna Remote 数据库文件过大（超过 50 MB 限制）".into());
+        }
         let source_modified_at =
             chrono::DateTime::<Utc>::from(metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH))
                 .to_rfc3339();
@@ -88,7 +92,9 @@ impl Database {
         )
         .map_err(|error| format!("无法只读打开 Luna Remote 数据库：{error}"))?;
         connection
-            .execute_batch("PRAGMA query_only = ON; BEGIN DEFERRED TRANSACTION;")
+            .execute_batch(
+                "PRAGMA trusted_schema = OFF; PRAGMA query_only = ON; BEGIN DEFERRED TRANSACTION;",
+            )
             .map_err(|error| error.to_string())?;
 
         let required_tables = ["bookmarks", "settings", "known_hosts"];
@@ -128,7 +134,7 @@ impl Database {
         let connections = {
             let mut statement = connection
                 .prepare(&format!(
-                    "SELECT id,name,host,port,username,authType,privateKeyPath,jumpBookmarkId,groupName,favorite,keepaliveEnabled,keepaliveIntervalSeconds,keepaliveCountMax,note FROM bookmarks ORDER BY {order}"
+                    "SELECT id,name,host,port,username,authType,privateKeyPath,jumpBookmarkId,groupName,favorite,keepaliveEnabled,keepaliveIntervalSeconds,keepaliveCountMax,note FROM bookmarks ORDER BY {order} LIMIT 10001"
                 ))
                 .map_err(|error| error.to_string())?;
             statement
@@ -190,7 +196,7 @@ impl Database {
 
         let raw_settings = {
             let mut statement = connection
-                .prepare("SELECT key,value FROM settings")
+                .prepare("SELECT key,value FROM settings WHERE key IN ('bookmarkGroups','portForwardProfiles','uiTheme','terminalSettings','language')")
                 .map_err(|error| error.to_string())?;
             statement
                 .query_map([], |row| {
@@ -241,7 +247,7 @@ impl Database {
             .collect();
         let known_hosts = {
             let mut statement = connection
-                .prepare("SELECT host,port,fingerprint FROM known_hosts ORDER BY host,port")
+                .prepare("SELECT host,port,fingerprint FROM known_hosts ORDER BY host,port LIMIT 100001")
                 .map_err(|error| error.to_string())?;
             statement
                 .query_map([], |row| {
@@ -322,291 +328,289 @@ impl Database {
     }
 
     fn initialize(&self) -> Result<(), String> {
-        self.with_conn(|db| db.execute_batch(r#"
-            PRAGMA journal_mode = WAL;
-            PRAGMA foreign_keys = ON;
-            CREATE TABLE IF NOT EXISTS bookmarks (
-              id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
-              username TEXT NOT NULL, authType TEXT NOT NULL, privateKeyPath TEXT NOT NULL DEFAULT '',
-              jumpBookmarkId TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', groupName TEXT NOT NULL DEFAULT '',
-              favorite INTEGER NOT NULL DEFAULT 0, lastConnectedAt TEXT NOT NULL DEFAULT '',
-              keepaliveEnabled INTEGER NOT NULL DEFAULT 1, keepaliveIntervalSeconds INTEGER NOT NULL DEFAULT 15,
-              keepaliveCountMax INTEGER NOT NULL DEFAULT 3, sortOrder INTEGER NOT NULL DEFAULT 0,
-              createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS credential_refs (bookmarkId TEXT PRIMARY KEY, account TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS known_hosts (host TEXT NOT NULL, port INTEGER NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(host, port));
-            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS database_profiles (
-              id TEXT PRIMARY KEY, name TEXT NOT NULL, driver TEXT NOT NULL, host TEXT NOT NULL DEFAULT '',
-              port INTEGER NOT NULL DEFAULT 0, username TEXT NOT NULL DEFAULT '', databaseName TEXT NOT NULL DEFAULT '',
-              groupName TEXT NOT NULL DEFAULT '', favorite INTEGER NOT NULL DEFAULT 0, sortOrder INTEGER NOT NULL DEFAULT 0,
-              sshBookmarkId TEXT NOT NULL DEFAULT '', sslEnabled INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
-              createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS database_credential_refs (profileId TEXT PRIMARY KEY, account TEXT NOT NULL,
-              FOREIGN KEY(profileId) REFERENCES database_profiles(id) ON DELETE CASCADE);
-            CREATE TABLE IF NOT EXISTS mux_sessions (
-              id TEXT PRIMARY KEY, name TEXT NOT NULL, rootPath TEXT NOT NULL DEFAULT '',
-              layoutJson TEXT NOT NULL DEFAULT '', sortOrder INTEGER NOT NULL DEFAULT 0,
-              createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS transfers (
-              id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, bookmarkId TEXT NOT NULL DEFAULT '', direction TEXT NOT NULL,
-              sourcePath TEXT NOT NULL, destinationPath TEXT NOT NULL, displayName TEXT NOT NULL, status TEXT NOT NULL,
-              bytesTotal INTEGER NOT NULL, bytesTransferred INTEGER NOT NULL, speed REAL NOT NULL, error TEXT,
-              createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS agent_control_grants (
-              id TEXT PRIMARY KEY, sourcePaneId TEXT NOT NULL,
-              targetResourceKind TEXT NOT NULL, targetResourceId TEXT NOT NULL,
-              access TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
-              UNIQUE(sourcePaneId, targetResourceKind, targetResourceId),
-              FOREIGN KEY(sourcePaneId) REFERENCES mux_panes(id) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS control_audit (
-              id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, callerId TEXT NOT NULL,
-              callerKind TEXT NOT NULL, operation TEXT NOT NULL, resourceKind TEXT NOT NULL DEFAULT '',
-              resourceId TEXT NOT NULL DEFAULT '', argumentsJson TEXT NOT NULL,
-              result TEXT NOT NULL, errorCode TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS control_audit_timestamp ON control_audit(timestamp);
-        "#))?;
-        let has_layout_json = self.with_conn(|db| {
-            let mut statement = db.prepare("PRAGMA table_info(mux_sessions)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(columns.iter().any(|column| column == "layoutJson"))
-        })?;
-        let has_launch_profile_id = self.with_conn(|db| {
-            let mut statement = db.prepare("PRAGMA table_info(mux_panes)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(columns.iter().any(|column| column == "launchProfileId"))
-        })?;
-        let has_reuse_local_profile = self.with_conn(|db| {
-            let mut statement = db.prepare("PRAGMA table_info(browser_resources)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(columns.iter().any(|column| column == "reuseLocalProfile"))
-        })?;
-        let has_retain_profile = self.with_conn(|db| {
-            let mut statement = db.prepare("PRAGMA table_info(browser_resources)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(columns.iter().any(|column| column == "retainProfile"))
-        })?;
-        let has_tool_profiles_json = self.with_conn(|db| {
-            let mut statement = db.prepare("PRAGMA table_info(browser_resources)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(columns.iter().any(|column| column == "toolProfilesJson"))
-        })?;
-        // Kept only to be dropped: the old request-level temporary choice was
-        // retired. Profile retention now belongs to the Browser Resource through
-        // `retainProfile`, with a safe default for old rows.
-        let has_temporary_profile = self.with_conn(|db| {
-            let mut statement = db.prepare("PRAGMA table_info(browser_resources)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(columns.iter().any(|column| column == "temporaryProfile"))
-        })?;
-        let has_resource_grants = self.with_conn(|db| {
-            let mut statement = db.prepare("PRAGMA table_info(agent_control_grants)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(columns.iter().any(|column| column == "targetResourceKind"))
-        })?;
-        self.with_conn(|db| {
-            let transaction = db.transaction()?;
-            if !has_layout_json {
-                transaction.execute(
-                    "ALTER TABLE mux_sessions ADD COLUMN layoutJson TEXT NOT NULL DEFAULT ''",
-                    [],
-                )?;
-            }
-            transaction.execute_batch(
-                r#"
-                CREATE TABLE IF NOT EXISTS mux_panes (
-                  id TEXT PRIMARY KEY, muxSessionId TEXT NOT NULL, kind TEXT NOT NULL,
-                  title TEXT NOT NULL, targetId TEXT NOT NULL DEFAULT '', bookmarkId TEXT NOT NULL DEFAULT '',
-                  cwd TEXT NOT NULL DEFAULT '', command TEXT NOT NULL DEFAULT '', sortOrder INTEGER NOT NULL DEFAULT 0,
-                  createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
-                  FOREIGN KEY(muxSessionId) REFERENCES mux_sessions(id) ON DELETE CASCADE
-                );
-                CREATE TABLE IF NOT EXISTS browser_resources (
-                  id TEXT PRIMARY KEY, muxSessionId TEXT NOT NULL, name TEXT NOT NULL,
-                  sourcePaneId TEXT NOT NULL DEFAULT '', bookmarkId TEXT NOT NULL DEFAULT '',
-                  url TEXT NOT NULL DEFAULT 'about:blank',
-                  sortOrder INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
-                  FOREIGN KEY(muxSessionId) REFERENCES mux_sessions(id) ON DELETE CASCADE
-                );
-                "#,
+        const LATEST_SCHEMA_VERSION: i64 = 13;
+        let current_version = self.with_conn(|db| {
+            db.execute_batch(
+                "PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
             )?;
-            if !has_launch_profile_id {
-                transaction.execute(
-                    "ALTER TABLE mux_panes ADD COLUMN launchProfileId TEXT NOT NULL DEFAULT ''",
-                    [],
-                )?;
-            }
-            // Retained as an inert compatibility column; no API exposes or uses it.
-            // Added by ALTER rather than to the CREATE TABLE above so that a
-            // fresh database and an existing one take the same path, and the
-            // migration stays idempotent when run again.
-            if !has_reuse_local_profile {
-                transaction.execute(
-                    "ALTER TABLE browser_resources ADD COLUMN reuseLocalProfile INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )?;
-            }
-            if !has_retain_profile {
-                transaction.execute(
-                    "ALTER TABLE browser_resources ADD COLUMN retainProfile INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )?;
-            }
-            if !has_tool_profiles_json {
-                transaction.execute(
-                    "ALTER TABLE browser_resources ADD COLUMN toolProfilesJson TEXT NOT NULL DEFAULT '[\"core\",\"tabs\"]'",
-                    [],
-                )?;
-            }
-            if has_temporary_profile {
-                transaction
-                    .execute("ALTER TABLE browser_resources DROP COLUMN temporaryProfile", [])?;
-            }
-            if !has_resource_grants {
-                let browser_pane_ids = {
-                    let mut statement = transaction
-                        .prepare("SELECT id FROM mux_panes WHERE kind='browser'")?;
-                    statement
-                        .query_map([], |row| row.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<HashSet<_>>>()?
-                };
-                transaction.execute_batch(
-                    r#"
-                    INSERT OR IGNORE INTO browser_resources(
-                      id,muxSessionId,name,sourcePaneId,bookmarkId,url,
-                      sortOrder,createdAt,updatedAt
-                    )
-                    SELECT id,muxSessionId,title,targetId,bookmarkId,
-                      CASE WHEN trim(command)='' THEN 'about:blank' ELSE command END,
-                      sortOrder,createdAt,updatedAt
-                    FROM mux_panes WHERE kind='browser';
-                    CREATE TABLE agent_control_grants_v10 (
-                      id TEXT PRIMARY KEY, sourcePaneId TEXT NOT NULL,
-                      targetResourceKind TEXT NOT NULL, targetResourceId TEXT NOT NULL,
-                      access TEXT NOT NULL, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
-                      UNIQUE(sourcePaneId, targetResourceKind, targetResourceId),
-                      FOREIGN KEY(sourcePaneId) REFERENCES mux_panes(id) ON DELETE CASCADE
-                    );
-                    INSERT INTO agent_control_grants_v10(
-                      id,sourcePaneId,targetResourceKind,targetResourceId,access,createdAt,updatedAt
-                    )
-                    SELECT id,sourcePaneId,
-                      CASE WHEN targetPaneId IN (SELECT id FROM mux_panes WHERE kind='browser')
-                        THEN 'browser' ELSE 'pane' END,
-                      targetPaneId,access,createdAt,updatedAt
-                    FROM agent_control_grants;
-                    DROP TABLE agent_control_grants;
-                    ALTER TABLE agent_control_grants_v10 RENAME TO agent_control_grants;
-                    "#,
-                )?;
-                if !browser_pane_ids.is_empty() {
-                    let sessions = {
-                        let mut statement = transaction
-                            .prepare("SELECT id,layoutJson FROM mux_sessions")?;
-                        statement
-                            .query_map([], |row| {
-                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                            })?
-                            .collect::<rusqlite::Result<Vec<_>>>()?
-                    };
-                    for (session_id, layout_json) in sessions {
-                        let layout = serde_json::from_str::<MuxSplitNode>(&layout_json).ok();
-                        let pruned = layout.and_then(|node| {
-                            prune_mux_layout(node, &browser_pane_ids)
-                        });
-                        let next_json = pruned
-                            .as_ref()
-                            .map(serde_json::to_string)
-                            .transpose()
-                            .map_err(|error| {
-                                rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                            })?
-                            .unwrap_or_default();
-                        transaction.execute(
-                            "UPDATE mux_sessions SET layoutJson=? WHERE id=?",
-                            params![next_json, session_id],
-                        )?;
-                    }
-                    transaction.execute("DELETE FROM mux_panes WHERE kind='browser'", [])?;
-                }
-            }
-            // Grant rows were migration input for the abandoned per-Pane model.
-            transaction.execute_batch(
-                "DROP TABLE IF EXISTS agent_control_grants; PRAGMA user_version = 10;",
-            )?;
-            transaction.commit()
+            db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
         })?;
-        self.with_conn(|db| {
-            let has_proxy_server = {
+        if current_version < LATEST_SCHEMA_VERSION {
+            self.with_conn(|db| db.execute_batch(r#"
+                CREATE TABLE IF NOT EXISTS bookmarks (
+                  id TEXT PRIMARY KEY, name TEXT NOT NULL, host TEXT NOT NULL, port INTEGER NOT NULL,
+                  username TEXT NOT NULL, authType TEXT NOT NULL, privateKeyPath TEXT NOT NULL DEFAULT '',
+                  jumpBookmarkId TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', groupName TEXT NOT NULL DEFAULT '',
+                  favorite INTEGER NOT NULL DEFAULT 0, lastConnectedAt TEXT NOT NULL DEFAULT '',
+                  keepaliveEnabled INTEGER NOT NULL DEFAULT 1, keepaliveIntervalSeconds INTEGER NOT NULL DEFAULT 15,
+                  keepaliveCountMax INTEGER NOT NULL DEFAULT 3, sortOrder INTEGER NOT NULL DEFAULT 0,
+                  createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS credential_refs (bookmarkId TEXT PRIMARY KEY, account TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS known_hosts (host TEXT NOT NULL, port INTEGER NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(host, port));
+                CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS database_profiles (
+                  id TEXT PRIMARY KEY, name TEXT NOT NULL, driver TEXT NOT NULL, host TEXT NOT NULL DEFAULT '',
+                  port INTEGER NOT NULL DEFAULT 0, username TEXT NOT NULL DEFAULT '', databaseName TEXT NOT NULL DEFAULT '',
+                  groupName TEXT NOT NULL DEFAULT '', favorite INTEGER NOT NULL DEFAULT 0, sortOrder INTEGER NOT NULL DEFAULT 0,
+                  sshBookmarkId TEXT NOT NULL DEFAULT '', sslEnabled INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
+                  createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS database_credential_refs (profileId TEXT PRIMARY KEY, account TEXT NOT NULL,
+                  FOREIGN KEY(profileId) REFERENCES database_profiles(id) ON DELETE CASCADE);
+                CREATE TABLE IF NOT EXISTS mux_sessions (
+                  id TEXT PRIMARY KEY, name TEXT NOT NULL, rootPath TEXT NOT NULL DEFAULT '',
+                  layoutJson TEXT NOT NULL DEFAULT '', sortOrder INTEGER NOT NULL DEFAULT 0,
+                  createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS transfers (
+                  id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, bookmarkId TEXT NOT NULL DEFAULT '', direction TEXT NOT NULL,
+                  sourcePath TEXT NOT NULL, destinationPath TEXT NOT NULL, displayName TEXT NOT NULL, status TEXT NOT NULL,
+                  bytesTotal INTEGER NOT NULL, bytesTransferred INTEGER NOT NULL, speed REAL NOT NULL, error TEXT,
+                  createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS control_audit (
+                  id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, callerId TEXT NOT NULL,
+                  callerKind TEXT NOT NULL, operation TEXT NOT NULL, resourceKind TEXT NOT NULL DEFAULT '',
+                  resourceId TEXT NOT NULL DEFAULT '', argumentsJson TEXT NOT NULL,
+                  result TEXT NOT NULL, errorCode TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS control_audit_timestamp ON control_audit(timestamp);
+            "#))?;
+            let has_layout_json = self.with_conn(|db| {
+                let mut statement = db.prepare("PRAGMA table_info(mux_sessions)")?;
+                let columns = statement
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(columns.iter().any(|column| column == "layoutJson"))
+            })?;
+            let has_launch_profile_id = self.with_conn(|db| {
+                let mut statement = db.prepare("PRAGMA table_info(mux_panes)")?;
+                let columns = statement
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(columns.iter().any(|column| column == "launchProfileId"))
+            })?;
+            let has_reuse_local_profile = self.with_conn(|db| {
                 let mut statement = db.prepare("PRAGMA table_info(browser_resources)")?;
-                let columns = statement.query_map([], |row| row.get::<_, String>(1))?
+                let columns = statement
+                    .query_map([], |row| row.get::<_, String>(1))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                columns.iter().any(|column| column == "proxyServer")
-            };
-            let transaction = db.transaction()?;
-            if !has_proxy_server {
-                transaction.execute("ALTER TABLE browser_resources ADD COLUMN proxyServer TEXT NOT NULL DEFAULT ''", [])?;
-            }
-            let has_proxy_enabled = {
-                let mut statement = transaction.prepare("PRAGMA table_info(browser_resources)")?;
-                let columns = statement.query_map([], |row| row.get::<_, String>(1))?
+                Ok(columns.iter().any(|column| column == "reuseLocalProfile"))
+            })?;
+            let has_retain_profile = self.with_conn(|db| {
+                let mut statement = db.prepare("PRAGMA table_info(browser_resources)")?;
+                let columns = statement
+                    .query_map([], |row| row.get::<_, String>(1))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                columns.iter().any(|column| column == "proxyEnabled")
-            };
-            if !has_proxy_enabled {
-                transaction.execute_batch("ALTER TABLE browser_resources ADD COLUMN proxyEnabled INTEGER NOT NULL DEFAULT 0; UPDATE browser_resources SET proxyEnabled = CASE WHEN proxyServer <> '' THEN 1 ELSE 0 END;")?;
-            }
-            transaction.execute_batch("PRAGMA user_version = 12;")?;
-            transaction.commit()
-        })?;
-        let has_sort_order = self.with_conn(|db| {
-            let mut statement = db.prepare("PRAGMA table_info(bookmarks)")?;
-            let columns = statement
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(columns.iter().any(|column| column == "sortOrder"))
-        })?;
-        if !has_sort_order {
+                Ok(columns.iter().any(|column| column == "retainProfile"))
+            })?;
+            let has_tool_profiles_json = self.with_conn(|db| {
+                let mut statement = db.prepare("PRAGMA table_info(browser_resources)")?;
+                let columns = statement
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(columns.iter().any(|column| column == "toolProfilesJson"))
+            })?;
+            let has_temporary_profile = self.with_conn(|db| {
+                let mut statement = db.prepare("PRAGMA table_info(browser_resources)")?;
+                let columns = statement
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(columns.iter().any(|column| column == "temporaryProfile"))
+            })?;
+            let has_legacy_grants_table = self.with_conn(|db| {
+                let exists = db
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_control_grants'",
+                        [],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    return Ok(false);
+                }
+                let mut statement = db.prepare("PRAGMA table_info(agent_control_grants)")?;
+                let columns = statement
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(!columns.iter().any(|column| column == "targetResourceKind"))
+            })?;
             self.with_conn(|db| {
                 let transaction = db.transaction()?;
-                transaction.execute(
-                    "ALTER TABLE bookmarks ADD COLUMN sortOrder INTEGER NOT NULL DEFAULT 0",
-                    [],
-                )?;
-                let ids = {
-                    let mut statement = transaction.prepare(
-                        "SELECT id FROM bookmarks ORDER BY favorite DESC, CASE WHEN lastConnectedAt='' THEN updatedAt ELSE lastConnectedAt END DESC",
-                    )?;
-                    statement
-                        .query_map([], |row| row.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                for (index, id) in ids.iter().enumerate() {
+                if !has_layout_json {
                     transaction.execute(
-                        "UPDATE bookmarks SET sortOrder=? WHERE id=?",
-                        params![index as i64, id],
+                        "ALTER TABLE mux_sessions ADD COLUMN layoutJson TEXT NOT NULL DEFAULT ''",
+                        [],
                     )?;
                 }
+                transaction.execute_batch(
+                    r#"
+                    CREATE TABLE IF NOT EXISTS mux_panes (
+                      id TEXT PRIMARY KEY, muxSessionId TEXT NOT NULL, kind TEXT NOT NULL,
+                      title TEXT NOT NULL, targetId TEXT NOT NULL DEFAULT '', bookmarkId TEXT NOT NULL DEFAULT '',
+                      cwd TEXT NOT NULL DEFAULT '', command TEXT NOT NULL DEFAULT '', sortOrder INTEGER NOT NULL DEFAULT 0,
+                      createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+                      FOREIGN KEY(muxSessionId) REFERENCES mux_sessions(id) ON DELETE CASCADE
+                    );
+                    CREATE TABLE IF NOT EXISTS browser_resources (
+                      id TEXT PRIMARY KEY, muxSessionId TEXT NOT NULL, name TEXT NOT NULL,
+                      sourcePaneId TEXT NOT NULL DEFAULT '', bookmarkId TEXT NOT NULL DEFAULT '',
+                      url TEXT NOT NULL DEFAULT 'about:blank',
+                      sortOrder INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL,
+                      FOREIGN KEY(muxSessionId) REFERENCES mux_sessions(id) ON DELETE CASCADE
+                    );
+                    "#,
+                )?;
+                if !has_launch_profile_id {
+                    transaction.execute(
+                        "ALTER TABLE mux_panes ADD COLUMN launchProfileId TEXT NOT NULL DEFAULT ''",
+                        [],
+                    )?;
+                }
+                if !has_reuse_local_profile {
+                    transaction.execute(
+                        "ALTER TABLE browser_resources ADD COLUMN reuseLocalProfile INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
+                }
+                if !has_retain_profile {
+                    transaction.execute(
+                        "ALTER TABLE browser_resources ADD COLUMN retainProfile INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
+                }
+                if !has_tool_profiles_json {
+                    transaction.execute(
+                        "ALTER TABLE browser_resources ADD COLUMN toolProfilesJson TEXT NOT NULL DEFAULT '[\"core\",\"tabs\"]'",
+                        [],
+                    )?;
+                }
+                if has_temporary_profile {
+                    transaction.execute(
+                        "ALTER TABLE browser_resources DROP COLUMN temporaryProfile",
+                        [],
+                    )?;
+                }
+                let has_browser_panes = transaction
+                    .query_row(
+                        "SELECT 1 FROM mux_panes WHERE kind='browser' LIMIT 1",
+                        [],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                transaction.execute_batch("DROP TABLE IF EXISTS agent_control_grants;")?;
+                if has_legacy_grants_table || has_browser_panes {
+                    let browser_pane_ids = {
+                        let mut statement =
+                            transaction.prepare("SELECT id FROM mux_panes WHERE kind='browser'")?;
+                        statement
+                            .query_map([], |row| row.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<HashSet<_>>>()?
+                    };
+                    transaction.execute_batch(
+                        r#"
+                        INSERT OR IGNORE INTO browser_resources(
+                          id,muxSessionId,name,sourcePaneId,bookmarkId,url,
+                          sortOrder,createdAt,updatedAt
+                        )
+                        SELECT id,muxSessionId,title,targetId,bookmarkId,
+                          CASE WHEN trim(command)='' THEN 'about:blank' ELSE command END,
+                          sortOrder,createdAt,updatedAt
+                        FROM mux_panes WHERE kind='browser';
+                        "#,
+                    )?;
+                    if !browser_pane_ids.is_empty() {
+                        let sessions = {
+                            let mut statement =
+                                transaction.prepare("SELECT id,layoutJson FROM mux_sessions")?;
+                            statement
+                                .query_map([], |row| {
+                                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                                })?
+                                .collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        for (session_id, layout_json) in sessions {
+                            let layout = serde_json::from_str::<MuxSplitNode>(&layout_json).ok();
+                            let pruned =
+                                layout.and_then(|node| prune_mux_layout(node, &browser_pane_ids));
+                            let next_json = pruned
+                                .as_ref()
+                                .map(serde_json::to_string)
+                                .transpose()
+                                .map_err(|error| {
+                                    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                                })?
+                                .unwrap_or_default();
+                            transaction.execute(
+                                "UPDATE mux_sessions SET layoutJson=? WHERE id=?",
+                                params![next_json, session_id],
+                            )?;
+                        }
+                        transaction.execute("DELETE FROM mux_panes WHERE kind='browser'", [])?;
+                    }
+                }
+                let has_proxy_server = {
+                    let mut statement = transaction.prepare("PRAGMA table_info(browser_resources)")?;
+                    let columns = statement
+                        .query_map([], |row| row.get::<_, String>(1))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    columns.iter().any(|column| column == "proxyServer")
+                };
+                if !has_proxy_server {
+                    transaction.execute(
+                        "ALTER TABLE browser_resources ADD COLUMN proxyServer TEXT NOT NULL DEFAULT ''",
+                        [],
+                    )?;
+                }
+                let has_proxy_enabled = {
+                    let mut statement = transaction.prepare("PRAGMA table_info(browser_resources)")?;
+                    let columns = statement
+                        .query_map([], |row| row.get::<_, String>(1))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    columns.iter().any(|column| column == "proxyEnabled")
+                };
+                if !has_proxy_enabled {
+                    transaction.execute_batch("ALTER TABLE browser_resources ADD COLUMN proxyEnabled INTEGER NOT NULL DEFAULT 0; UPDATE browser_resources SET proxyEnabled = CASE WHEN proxyServer <> '' THEN 1 ELSE 0 END;")?;
+                }
+                let has_sort_order = {
+                    let mut statement = transaction.prepare("PRAGMA table_info(bookmarks)")?;
+                    let columns = statement
+                        .query_map([], |row| row.get::<_, String>(1))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    columns.iter().any(|column| column == "sortOrder")
+                };
+                if !has_sort_order {
+                    transaction.execute(
+                        "ALTER TABLE bookmarks ADD COLUMN sortOrder INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )?;
+                    let ids = {
+                        let mut statement = transaction.prepare(
+                            "SELECT id FROM bookmarks ORDER BY favorite DESC, CASE WHEN lastConnectedAt='' THEN updatedAt ELSE lastConnectedAt END DESC",
+                        )?;
+                        statement
+                            .query_map([], |row| row.get::<_, String>(0))?
+                            .collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    for (index, id) in ids.iter().enumerate() {
+                        transaction.execute(
+                            "UPDATE bookmarks SET sortOrder=? WHERE id=?",
+                            params![index as i64, id],
+                        )?;
+                    }
+                }
+                transaction.execute_batch(
+                    r#"
+                    CREATE INDEX IF NOT EXISTS mux_panes_session ON mux_panes(muxSessionId);
+                    CREATE INDEX IF NOT EXISTS browser_resources_session ON browser_resources(muxSessionId);
+                    CREATE INDEX IF NOT EXISTS transfers_created_at ON transfers(createdAt);
+                    CREATE INDEX IF NOT EXISTS transfers_status ON transfers(status);
+                    PRAGMA user_version = 13;
+                    "#,
+                )?;
                 transaction.commit()
             })?;
         }
@@ -703,6 +707,7 @@ impl Database {
     }
 
     pub fn remove_database_profile(&self, id: &str) -> Result<(), String> {
+        let _ = self.forget_database_credential(id);
         self.with_conn(|db| {
             db.execute("DELETE FROM database_profiles WHERE id=?", [id])
                 .map(|_| ())
@@ -1272,10 +1277,37 @@ impl Database {
     }
 
     pub fn get_bookmark(&self, id: &str) -> Result<Option<Bookmark>, String> {
-        Ok(self
-            .list_bookmarks()?
-            .into_iter()
-            .find(|bookmark| bookmark.id == id))
+        self.with_conn(|db| {
+            db.query_row(
+                r#"SELECT b.id,b.name,b.host,b.port,b.username,b.authType,b.privateKeyPath,b.jumpBookmarkId,b.groupName,b.favorite,b.lastConnectedAt,b.keepaliveEnabled,b.keepaliveIntervalSeconds,b.keepaliveCountMax,b.note,b.sortOrder,b.createdAt,b.updatedAt,
+                   CASE WHEN c.bookmarkId IS NOT NULL THEN 1 ELSE 0 END FROM bookmarks b LEFT JOIN credential_refs c ON c.bookmarkId=b.id WHERE b.id=?"#,
+                [id],
+                |row| {
+                    Ok(Bookmark {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        host: row.get(2)?,
+                        port: row.get(3)?,
+                        username: row.get(4)?,
+                        auth_type: AuthType::parse(&row.get::<_, String>(5)?),
+                        private_key_path: row.get(6)?,
+                        jump_bookmark_id: row.get(7)?,
+                        group_name: row.get(8)?,
+                        favorite: row.get::<_, i64>(9)? != 0,
+                        last_connected_at: row.get(10)?,
+                        keepalive_enabled: row.get::<_, i64>(11)? != 0,
+                        keepalive_interval_seconds: row.get(12)?,
+                        keepalive_count_max: row.get(13)?,
+                        note: row.get(14)?,
+                        sort_order: row.get(15)?,
+                        created_at: row.get(16)?,
+                        updated_at: row.get(17)?,
+                        has_saved_credential: row.get::<_, i64>(18)? != 0,
+                    })
+                },
+            )
+            .optional()
+        })
     }
 
     pub fn save_bookmark(&self, mut input: BookmarkInput) -> Result<Bookmark, String> {
@@ -1294,10 +1326,26 @@ impl Database {
                 return Err("连接不能将自身设置为跳板机".into());
             }
         }
-        if !input.jump_bookmark_id.is_empty()
-            && self.get_bookmark(&input.jump_bookmark_id)?.is_none()
-        {
-            return Err("选择的跳板机连接不存在".into());
+        if !input.jump_bookmark_id.is_empty() {
+            let Some(jump) = self.get_bookmark(&input.jump_bookmark_id)? else {
+                return Err("选择的跳板机连接不存在".into());
+            };
+            if !jump.jump_bookmark_id.is_empty() {
+                return Err("暂仅支持一级跳板机，目标跳板机不能再配置上级跳板机".into());
+            }
+            if let Some(id) = input.id.as_deref() {
+                let used_as_jump = self.with_conn(|db| {
+                    db.query_row(
+                        "SELECT 1 FROM bookmarks WHERE jumpBookmarkId=? LIMIT 1",
+                        [id],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                })?;
+                if used_as_jump.is_some() {
+                    return Err("当前连接已被其他连接用作跳板机，不能再配置上级跳板机".into());
+                }
+            }
         }
         let now = Utc::now().to_rfc3339();
         let existing = input
@@ -1317,11 +1365,11 @@ impl Database {
         } else {
             0
         };
-        if existing
+        let auth_type_changed = existing
             .as_ref()
-            .is_some_and(|item| item.auth_type != input.auth_type)
-        {
-            self.forget_credential(existing.as_ref().unwrap().id.as_str())?;
+            .is_some_and(|item| item.auth_type != input.auth_type);
+        if auth_type_changed && let Some(item) = existing.as_ref() {
+            self.forget_credential(&item.id)?;
         }
         let bookmark = Bookmark {
             id: input.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -1342,9 +1390,10 @@ impl Database {
             keepalive_interval_seconds: input.keepalive_interval_seconds.clamp(5, 300),
             keepalive_count_max: input.keepalive_count_max.clamp(1, 10),
             note: input.note,
-            has_saved_credential: existing
-                .as_ref()
-                .is_some_and(|item| item.has_saved_credential),
+            has_saved_credential: !auth_type_changed
+                && existing
+                    .as_ref()
+                    .is_some_and(|item| item.has_saved_credential),
             sort_order: existing
                 .as_ref()
                 .map(|item| item.sort_order)
@@ -1605,7 +1654,7 @@ impl Database {
             if import_host_keys {
                 for entry in &snapshot.known_hosts {
                     transaction.execute(
-                        "INSERT OR REPLACE INTO known_hosts(host,port,fingerprint) VALUES(?,?,?)",
+                        "INSERT OR IGNORE INTO known_hosts(host,port,fingerprint) VALUES(?,?,?)",
                         params![entry.host.trim(), entry.port, entry.fingerprint.trim()],
                     )?;
                 }
@@ -1990,16 +2039,28 @@ impl Database {
     }
 
     pub fn get_setting<T: DeserializeOwned>(&self, key: &str, fallback: T) -> T {
-        self.with_conn(|db| {
+        let raw = match self.with_conn(|db| {
             db.query_row("SELECT value FROM settings WHERE key=?", [key], |row| {
                 row.get::<_, String>(0)
             })
             .optional()
-        })
-        .ok()
-        .flatten()
-        .and_then(|value| serde_json::from_str(&value).ok())
-        .unwrap_or(fallback)
+        }) {
+            Ok(raw) => raw,
+            Err(error) => {
+                eprintln!("Failed to read setting '{key}': {error}");
+                return fallback;
+            }
+        };
+        let Some(value) = raw else {
+            return fallback;
+        };
+        match serde_json::from_str(&value) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                eprintln!("Failed to deserialize setting '{key}': {error}");
+                fallback
+            }
+        }
     }
     pub fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> Result<(), String> {
         let json = serde_json::to_string(value).map_err(|e| e.to_string())?;

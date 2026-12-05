@@ -300,9 +300,28 @@ impl LunaMcpService {
                 access: ControlAccess::Write,
             });
         }
-        for runtime in self
-            .terminal_runtimes
-            .list_terminal_runtimes()?
+        let all_runtimes = self.terminal_runtimes.list_terminal_runtimes()?;
+        let caller_target_id = all_runtimes
+            .iter()
+            .find(|runtime| runtime.runtime_id == context.runtime_id)
+            .map(|runtime| runtime.target_id.clone());
+        let caller_is_remote_ssh = caller_target_id
+            .as_deref()
+            .is_some_and(|target_id| target_id.starts_with("ssh-bookmark:"));
+        if caller_is_remote_ssh {
+            // Remote SSH Agents must not escape to host local shells or unrelated saved SSH hosts.
+            caller
+                .grants
+                .retain(|grant| grant.resource_kind != ControlResourceKind::TerminalTarget);
+            if let Some(target_id) = caller_target_id.clone() {
+                caller.grants.push(ControlGrant {
+                    resource_kind: ControlResourceKind::TerminalTarget,
+                    resource_id: Some(target_id),
+                    access: ControlAccess::Read,
+                });
+            }
+        }
+        for runtime in all_runtimes
             .into_iter()
             .filter(|runtime| {
                 matches!(
@@ -321,6 +340,8 @@ impl LunaMcpService {
                             .map(|context| context.mux_session_id.as_str())
                     })
                     == Some(context.mux_session_id.as_str())
+                    && (!caller_is_remote_ssh
+                        || caller_target_id.as_deref() == Some(runtime.target_id.as_str()))
             })
         {
             caller.grants.push(ControlGrant {
@@ -979,6 +1000,26 @@ fn control_arguments_schema(operation: &str) -> Value {
             "required": ["paused"],
             "additionalProperties": false
         }),
+        "transfer.enqueue" => json!({
+            "type": "object",
+            "properties": {
+                "direction": { "type": "string", "enum": ["upload", "download"], "description": "Transfer direction." },
+                "sourcePaths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Source file or directory paths." },
+                "destinationDirectory": { "type": "string", "description": "Destination directory path." }
+            },
+            "required": ["direction", "sourcePaths", "destinationDirectory"],
+            "additionalProperties": false
+        }),
+        "transfer.cancel" => empty_object_schema(),
+        "tunnel.start" => json!({
+            "type": "object",
+            "properties": {
+                "profileId": { "type": "string", "description": "Saved port-forward profile ID to start." }
+            },
+            "required": ["profileId"],
+            "additionalProperties": false
+        }),
+        "tunnel.stop" => empty_object_schema(),
         "tunnel.profiles.list" => json!({
             "type": "object",
             "properties": {

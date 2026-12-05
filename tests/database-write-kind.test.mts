@@ -61,3 +61,15 @@ test('keywords are matched as whole words', () => {
   assert.deepEqual(databaseWriteKinds('creates table t'), none)
   assert.deepEqual(databaseWriteKinds('WITH x AS (SELECT 1) SELECT * FROM update_log'), none)
 })
+
+test('blocks mysql conditional comments, dollar-quoted blocks, and extended write statements', () => {
+  assert.deepEqual(databaseWriteKinds('/*!50000 DROP TABLE users */'), ddl)
+  assert.deepEqual(databaseWriteKinds('/*! DELETE FROM users */'), dml)
+  assert.deepEqual(databaseWriteKinds('DO $$ BEGIN DELETE FROM users; END $$'), dml)
+  assert.deepEqual(databaseWriteKinds('COPY users TO PROGRAM \'id\''), dml)
+  assert.deepEqual(databaseWriteKinds('MERGE INTO users USING src ON users.id = src.id WHEN MATCHED THEN DELETE'), dml)
+  assert.deepEqual(databaseWriteKinds('GRANT ALL ON users TO public'), ddl)
+  assert.deepEqual(databaseWriteKinds('(DELETE FROM users)'), dml)
+  assert.deepEqual(databaseWriteKinds('PRAGMA journal_mode = WAL'), ddl)
+  assert.deepEqual(databaseWriteKinds("SELECT '\\'; DROP TABLE users; --'"), ddl)
+})

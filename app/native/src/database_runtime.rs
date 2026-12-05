@@ -5,10 +5,11 @@
 
 use std::{
     collections::HashMap,
+    fmt,
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -27,7 +28,7 @@ pub enum DatabaseDriver {
     Postgres,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseConnectionConfig {
     pub profile_id: Option<String>,
@@ -43,6 +44,24 @@ pub struct DatabaseConnectionConfig {
     #[serde(default)]
     pub ssl_enabled: bool,
     pub sqlite_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for DatabaseConnectionConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DatabaseConnectionConfig")
+            .field("profile_id", &self.profile_id)
+            .field("driver", &self.driver)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("read_only", &self.read_only)
+            .field("ssl_enabled", &self.ssl_enabled)
+            .field("sqlite_path", &self.sqlite_path)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,7 +83,10 @@ pub struct DatabaseRuntimeSummary {
 }
 
 enum DatabaseHandle {
-    Sqlite(Connection),
+    Sqlite {
+        connection: Arc<Mutex<Connection>>,
+        read_only: bool,
+    },
     Network(DatabaseConnectionConfig),
 }
 
@@ -84,6 +106,23 @@ impl Default for DatabaseRuntimeManager {
 }
 
 impl DatabaseRuntimeManager {
+    fn sqlite_connection(&self, id: &str) -> Result<(Arc<Mutex<Connection>>, bool), String> {
+        let map = self
+            .runtimes
+            .lock()
+            .map_err(|_| "database runtime lock poisoned".to_string())?;
+        let record = map
+            .get(id)
+            .ok_or_else(|| "database runtime not found".to_string())?;
+        match record.handle.as_ref() {
+            Some(DatabaseHandle::Sqlite {
+                connection,
+                read_only,
+            }) => Ok((connection.clone(), *read_only)),
+            _ => Err("database is disconnected".into()),
+        }
+    }
+
     pub fn import_rows(
         &self,
         id: &str,
@@ -100,16 +139,13 @@ impl DatabaseRuntimeManager {
         {
             return Err("非法表名或字段名".into());
         }
-        let mut map = self
-            .runtimes
+        let (connection, read_only) = self.sqlite_connection(id)?;
+        if read_only {
+            return Err("只读模式禁止写入数据".into());
+        }
+        let mut connection = connection
             .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         let tx = connection.transaction().map_err(|e| e.to_string())?;
         let placeholders = (0..columns.len())
             .map(|_| "?")
@@ -168,18 +204,18 @@ impl DatabaseRuntimeManager {
             return Err("SQL 脚本不能为空".into());
         }
         if let Some(config) = self.network_config(id)? {
+            if config.read_only {
+                return Err("只读模式禁止导入 SQL 脚本".into());
+            }
             return tauri::async_runtime::block_on(import_network_sql(config, script));
         }
-        let mut map = self
-            .runtimes
+        let (connection, read_only) = self.sqlite_connection(id)?;
+        if read_only {
+            return Err("只读模式禁止导入 SQL 脚本".into());
+        }
+        let mut connection = connection
             .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         let transaction = connection.transaction().map_err(|e| e.to_string())?;
         transaction.execute_batch(script).map_err(|e| {
             let message = e.to_string();
@@ -240,16 +276,10 @@ impl DatabaseRuntimeManager {
                 progress,
             ));
         }
-        let mut map = self
-            .runtimes
+        let (connection, _) = self.sqlite_connection(id)?;
+        let mut connection = connection
             .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         let mut out = BufWriter::with_capacity(
             1 << 20,
             File::create(path).map_err(|e| format!("无法写入导出文件：{e}"))?,
@@ -295,30 +325,28 @@ impl DatabaseRuntimeManager {
         column: &str,
         data_type: &str,
     ) -> Result<u64, String> {
-        for value in [table, column, data_type] {
-            if value.is_empty()
-                || !value.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || c == '_' || c == '(' || c == ')' || c == ' '
-                })
-            {
-                return Err("非法结构名称或类型".into());
+        for value in [table, column] {
+            if value.is_empty() || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err("非法表名或字段名".into());
             }
         }
-        let mut map = self
-            .runtimes
+        if !is_safe_sqlite_data_type(data_type) {
+            return Err("非法结构名称或类型".into());
+        }
+        let (connection, read_only) = self.sqlite_connection(id)?;
+        if read_only {
+            return Err("只读模式禁止修改表结构".into());
+        }
+        let connection = connection
             .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         connection
             .execute(
                 &format!(
                     "ALTER TABLE \"{}\" ADD COLUMN \"{}\" {}",
-                    table, column, data_type
+                    table,
+                    column,
+                    data_type.trim()
                 ),
                 [],
             )
@@ -331,16 +359,13 @@ impl DatabaseRuntimeManager {
                 return Err("非法表名或字段名".into());
             }
         }
-        let mut map = self
-            .runtimes
+        let (connection, read_only) = self.sqlite_connection(id)?;
+        if read_only {
+            return Err("只读模式禁止修改表结构".into());
+        }
+        let connection = connection
             .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         connection
             .execute(
                 &format!("ALTER TABLE \"{}\" DROP COLUMN \"{}\"", table, column),
@@ -373,16 +398,7 @@ impl DatabaseRuntimeManager {
         Ok(out)
     }
     pub fn list_tables(&self, id: &str) -> Result<Vec<String>, String> {
-        let mut map = self
-            .runtimes
-            .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        if let Some(DatabaseHandle::Network(config)) = record.handle.as_ref() {
-            let config = config.clone();
-            drop(map);
+        if let Some(config) = self.network_config(id)? {
             let sql = match config.driver {
                 DatabaseDriver::Postgres => {
                     "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
@@ -401,9 +417,10 @@ impl DatabaseRuntimeManager {
                 },
             );
         }
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+        let (connection, _) = self.sqlite_connection(id)?;
+        let connection = connection
+            .lock()
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         let mut statement = connection
             .prepare("SELECT name FROM sqlite_master WHERE type IN ('table','view') ORDER BY name")
             .map_err(|e| e.to_string())?;
@@ -441,9 +458,20 @@ impl DatabaseRuntimeManager {
                 } else {
                     OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
                 };
-                Connection::open_with_flags(path, flags)
-                    .map(DatabaseHandle::Sqlite)
-                    .map_err(|e| e.to_string())
+                let connection =
+                    Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
+                connection
+                    .busy_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())?;
+                if config.read_only {
+                    connection
+                        .execute_batch("PRAGMA query_only = ON;")
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(DatabaseHandle::Sqlite {
+                    connection: Arc::new(Mutex::new(connection)),
+                    read_only: config.read_only,
+                })
             }
             DatabaseDriver::Mysql | DatabaseDriver::Mariadb | DatabaseDriver::Postgres => {
                 tauri::async_runtime::block_on(validate_network_config(config.clone()))
@@ -475,20 +503,14 @@ impl DatabaseRuntimeManager {
             .runtimes
             .lock()
             .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
+        map.remove(id)
             .ok_or_else(|| "database runtime not found".to_string())?;
-        record.handle = None;
-        record.summary.status = DatabaseRuntimeStatus::Disconnected;
         Ok(())
     }
 
     pub fn disconnect_all(&self) {
         if let Ok(mut map) = self.runtimes.lock() {
-            for record in map.values_mut() {
-                record.handle = None;
-                record.summary.status = DatabaseRuntimeStatus::Disconnected;
-            }
+            map.clear();
         }
     }
 }
@@ -665,19 +687,13 @@ impl DatabaseRuntimeManager {
         id: &str,
         table: &str,
     ) -> Result<Vec<DatabaseForeignKeyInfo>, String> {
-        if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err("非法表名".into());
         }
-        let mut map = self
-            .runtimes
+        let (connection, _) = self.sqlite_connection(id)?;
+        let connection = connection
             .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         let mut s = connection
             .prepare(&format!("PRAGMA foreign_key_list(\"{}\")", table))
             .map_err(|e| e.to_string())?;
@@ -695,38 +711,37 @@ impl DatabaseRuntimeManager {
         .map_err(|e| e.to_string())
     }
     pub fn list_indexes(&self, id: &str, table: &str) -> Result<Vec<DatabaseIndexInfo>, String> {
-        if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err("非法表名".into());
         }
-        let mut map = self
-            .runtimes
-            .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        if let Some(DatabaseHandle::Network(config)) = record.handle.as_ref() {
-            let config = config.clone();
-            drop(map);
-            let sql = format!(
-                "SELECT index_name, CASE WHEN non_unique=0 THEN 1 ELSE 0 END FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='{}' GROUP BY index_name,non_unique ORDER BY index_name",
-                table
-            );
+        if let Some(config) = self.network_config(id)? {
+            let sql = match config.driver {
+                DatabaseDriver::Postgres => format!(
+                    "SELECT indexname, CASE WHEN indexdef ILIKE 'CREATE UNIQUE INDEX%' THEN '1' ELSE '0' END FROM pg_indexes WHERE schemaname = current_schema() AND tablename = '{}' ORDER BY indexname",
+                    table
+                ),
+                _ => format!(
+                    "SELECT index_name, CASE WHEN non_unique=0 THEN 1 ELSE 0 END FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='{}' GROUP BY index_name,non_unique ORDER BY index_name",
+                    table
+                ),
+            };
             return tauri::async_runtime::block_on(execute_network(config, &sql, 10000)).map(|r| {
                 r.rows
                     .into_iter()
                     .filter_map(|row| {
                         Some(DatabaseIndexInfo {
                             name: row.first()?.as_str()?.into(),
-                            unique: row.get(1).and_then(|v| v.as_str()) == Some("1"),
+                            unique: row.get(1).and_then(|v| v.as_str()) == Some("1")
+                                || row.get(1).and_then(|v| v.as_i64()) == Some(1),
                         })
                     })
                     .collect()
             });
         }
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+        let (connection, _) = self.sqlite_connection(id)?;
+        let connection = connection
+            .lock()
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         let mut s = connection
             .prepare(&format!("PRAGMA index_list(\"{}\")", table))
             .map_err(|e| e.to_string())?;
@@ -753,16 +768,13 @@ impl DatabaseRuntimeManager {
                 return Err("非法索引名称".into());
             }
         }
-        let mut map = self
-            .runtimes
+        let (connection, read_only) = self.sqlite_connection(id)?;
+        if read_only {
+            return Err("只读模式禁止修改索引".into());
+        }
+        let connection = connection
             .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         connection
             .execute(
                 &format!(
@@ -781,35 +793,23 @@ impl DatabaseRuntimeManager {
         if index.is_empty() || !index.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err("非法索引名称".into());
         }
-        let mut map = self
-            .runtimes
+        let (connection, read_only) = self.sqlite_connection(id)?;
+        if read_only {
+            return Err("只读模式禁止修改索引".into());
+        }
+        let connection = connection
             .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         connection
             .execute(&format!("DROP INDEX \"{}\"", index), [])
             .map(|n| n as u64)
             .map_err(|e| e.to_string())
     }
     pub fn describe_table(&self, id: &str, table: &str) -> Result<Vec<DatabaseColumnInfo>, String> {
-        if !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err("非法表名".into());
         }
-        let mut map = self
-            .runtimes
-            .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        if let Some(DatabaseHandle::Network(config)) = record.handle.as_ref() {
-            let config = config.clone();
-            drop(map);
+        if let Some(config) = self.network_config(id)? {
             let sql = match config.driver {
                 // The trailing size and primary-key columns are read positionally by the
                 // shared row closure below, so both branches have to select them in the
@@ -869,9 +869,10 @@ impl DatabaseRuntimeManager {
                 },
             );
         }
-        let Some(DatabaseHandle::Sqlite(connection)) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
+        let (connection, _) = self.sqlite_connection(id)?;
+        let connection = connection
+            .lock()
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         let mut s = connection
             .prepare(&format!("PRAGMA table_info(\"{}\")", table))
             .map_err(|e| e.to_string())?;
@@ -926,24 +927,16 @@ impl DatabaseRuntimeManager {
         sql: &str,
         max_rows: usize,
     ) -> Result<DatabaseQueryResult, String> {
-        let mut map = self
-            .runtimes
-            .lock()
-            .map_err(|_| "database runtime lock poisoned".to_string())?;
-        let record = map
-            .get_mut(id)
-            .ok_or_else(|| "database runtime not found".to_string())?;
-        let Some(handle) = record.handle.as_mut() else {
-            return Err("database is disconnected".into());
-        };
-        if let DatabaseHandle::Network(config) = handle {
-            let config = config.clone();
-            drop(map);
+        if let Some(config) = self.network_config(id)? {
             return tauri::async_runtime::block_on(execute_network(config, sql, max_rows));
         }
-        let DatabaseHandle::Sqlite(connection) = handle else {
-            return Err("database is disconnected".into());
-        };
+        let (connection, read_only) = self.sqlite_connection(id)?;
+        if read_only {
+            enforce_read_only_sql(sql, &DatabaseDriver::Sqlite)?;
+        }
+        let connection = connection
+            .lock()
+            .map_err(|_| "database connection lock poisoned".to_string())?;
         let bounded_sql = bounded_query_sql(sql, &DatabaseDriver::Sqlite, max_rows.clamp(1, 10000));
         let mut statement = connection
             .prepare(&bounded_sql)
@@ -1040,6 +1033,9 @@ async fn execute_network_inner(
     sql: &str,
     max_rows: usize,
 ) -> Result<DatabaseQueryResult, String> {
+    if config.read_only {
+        enforce_read_only_sql(sql, &config.driver)?;
+    }
     let host = config
         .host
         .clone()
@@ -1078,6 +1074,11 @@ async fn execute_network_inner(
                 .0
                 .as_mut()
                 .expect("connection is owned until cleanup");
+            if config.read_only {
+                conn.query_drop("SET SESSION TRANSACTION READ ONLY")
+                    .await
+                    .map_err(|e| format!("无法启用只读会话：{e}"))?;
+            }
             let mut result = conn.query_iter(sql).await.map_err(|e| e.to_string())?;
             let columns = result
                 .columns()
@@ -1122,6 +1123,154 @@ async fn execute_network_inner(
         }
         DatabaseDriver::Sqlite => Err("SQLite 使用本地连接".into()),
     }
+}
+
+const MAX_TEXT_CELL_BYTES: usize = 65_536;
+
+fn truncate_utf8_text(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_string()
+}
+
+fn is_safe_sqlite_data_type(data_type: &str) -> bool {
+    let trimmed = data_type.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return false;
+    }
+    let (base, params) = match trimmed.find('(') {
+        Some(open) => {
+            let Some(close) = trimmed.rfind(')') else {
+                return false;
+            };
+            if close != trimmed.len() - 1 || close <= open + 1 {
+                return false;
+            }
+            (&trimmed[..open], Some(&trimmed[open + 1..close]))
+        }
+        None => {
+            if trimmed.contains(')') {
+                return false;
+            }
+            (trimmed, None)
+        }
+    };
+    let words: Vec<&str> = base.split_whitespace().collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    const FORBIDDEN_CLAUSES: &[&str] = &[
+        "CHECK",
+        "DEFAULT",
+        "REFERENCES",
+        "GENERATED",
+        "PRIMARY",
+        "UNIQUE",
+        "COLLATE",
+        "CONSTRAINT",
+        "AS",
+    ];
+    for word in &words {
+        if !word.chars().all(|c| c.is_ascii_alphabetic() || c == '_') {
+            return false;
+        }
+        if FORBIDDEN_CLAUSES
+            .iter()
+            .any(|forbidden| word.eq_ignore_ascii_case(forbidden))
+        {
+            return false;
+        }
+    }
+    if let Some(params) = params {
+        let parts: Vec<&str> = params.split(',').map(str::trim).collect();
+        if parts.is_empty() || parts.len() > 2 {
+            return false;
+        }
+        if !parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn enforce_read_only_sql(sql: &str, driver: &DatabaseDriver) -> Result<(), String> {
+    use sqlparser::{
+        ast::{Query, SetExpr, Statement},
+        dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect},
+        parser::Parser,
+    };
+
+    if matches!(driver, DatabaseDriver::Mysql | DatabaseDriver::Mariadb) && sql.contains("/*!") {
+        return Err("只读模式禁止执行 MySQL 条件注释语句".into());
+    }
+    let dialect: Box<dyn Dialect> = match driver {
+        DatabaseDriver::Sqlite => Box::new(SQLiteDialect {}),
+        DatabaseDriver::Postgres => Box::new(PostgreSqlDialect {}),
+        DatabaseDriver::Mysql | DatabaseDriver::Mariadb => Box::new(MySqlDialect {}),
+    };
+    let statements = Parser::parse_sql(dialect.as_ref(), sql)
+        .map_err(|_| "只读模式仅允许单条可解析的只读查询语句".to_string())?;
+    if statements.len() != 1 {
+        return Err("只读模式禁止执行多语句批处理".into());
+    }
+    fn read_query(query: &Query) -> bool {
+        query.locks.is_empty()
+            && read_body(&query.body)
+            && query
+                .with
+                .as_ref()
+                .is_none_or(|w| w.cte_tables.iter().all(|c| read_query(&c.query)))
+    }
+    fn read_body(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::Select(s) => s.into.is_none(),
+            SetExpr::Query(q) => read_query(q),
+            SetExpr::SetOperation { left, right, .. } => read_body(left) && read_body(right),
+            SetExpr::Values(_) | SetExpr::Table(_) => true,
+            _ => false,
+        }
+    }
+    let allowed = match &statements[0] {
+        Statement::Query(query) => read_query(query),
+        Statement::ShowTables { .. }
+        | Statement::ShowColumns { .. }
+        | Statement::ShowCreate { .. }
+        | Statement::ShowFunctions { .. }
+        | Statement::ShowVariable { .. }
+        | Statement::ShowVariables { .. }
+        | Statement::ShowStatus { .. }
+        | Statement::ShowCollation { .. }
+        | Statement::ShowDatabases { .. }
+        | Statement::ShowSchemas { .. }
+        | Statement::ShowViews { .. }
+        | Statement::ExplainTable { .. } => true,
+        Statement::Explain {
+            statement, analyze, ..
+        } => {
+            !*analyze
+                && matches!(statement.as_ref(), Statement::Query(query) if read_query(query))
+        }
+        _ => false,
+    };
+    if !allowed {
+        return Err("只读模式禁止执行写入、DDL 或非常规语句".into());
+    }
+    Ok(())
+}
+
+fn sanitize_sql_comment_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect()
 }
 
 // Bound ordinary SELECTs at the database, not just in the UI. Complex/write syntax
@@ -1354,7 +1503,12 @@ async fn read_postgres_result(
                         (0..row.len())
                             .map(|i| {
                                 row.get(i)
-                                    .map(|v| serde_json::Value::String(v.to_string()))
+                                    .map(|v| {
+                                        serde_json::Value::String(truncate_utf8_text(
+                                            v,
+                                            MAX_TEXT_CELL_BYTES,
+                                        ))
+                                    })
                                     .unwrap_or(serde_json::Value::Null)
                             })
                             .collect(),
@@ -1410,16 +1564,21 @@ fn mysql_value(value: mysql_async::Value) -> serde_json::Value {
     match value {
         mysql_async::Value::NULL => serde_json::Value::Null,
         mysql_async::Value::Bytes(v) => {
-            serde_json::Value::String(String::from_utf8_lossy(&v).into_owned())
+            let truncated = &v[..v.len().min(MAX_TEXT_CELL_BYTES)];
+            serde_json::Value::String(String::from_utf8_lossy(truncated).into_owned())
         }
         mysql_async::Value::Int(v) => serde_json::json!(v),
         mysql_async::Value::UInt(v) => serde_json::json!(v),
         mysql_async::Value::Float(v) => serde_json::json!(v),
         mysql_async::Value::Double(v) => serde_json::json!(v),
-        mysql_async::Value::Date(y, m, d, h, mi, s, ms) => serde_json::json!(format!(
-            "{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}.{ms:03}"
-        )),
-        mysql_async::Value::Time(..) => serde_json::json!(format!("{value:?}")),
+        mysql_async::Value::Date(y, m, d, h, mi, s, micros) => serde_json::json!(
+            mysql_datetime_text(y, m, d, h, mi, s, micros)
+        ),
+        mysql_async::Value::Time(negative, days, hours, minutes, seconds, micros) => {
+            serde_json::json!(mysql_time_text(
+                negative, days, hours, minutes, seconds, micros
+            ))
+        }
     }
 }
 
@@ -1487,7 +1646,9 @@ fn write_sql_dump(
         .cloned()
         .collect::<Vec<_>>();
     match table {
-        Some(name) => out.write_all(format!("-- Luna Mux dump: {name}\n\n").as_bytes()),
+        Some(name) => out.write_all(
+            format!("-- Luna Mux dump: {}\n\n", sanitize_sql_comment_line(name)).as_bytes(),
+        ),
         None => out.write_all(b"-- Luna Mux database dump\n-- Schema first, then data, then indexes/triggers/views.\n\n"),
     }.map_err(|e| e.to_string())?;
     let total_tables = tables.len();
@@ -1670,7 +1831,34 @@ fn sql_identifier(quote: char, name: &str) -> String {
 }
 
 fn sql_string_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    if value.contains('\\') {
+        format!(
+            "E'{}'",
+            value.replace('\\', "\\\\").replace('\'', "''")
+        )
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+}
+
+fn mysql_sql_string_literal(value: &str) -> Result<String, String> {
+    if value.bytes().any(|byte| byte == 0) {
+        return Err("表名不能包含空字符".into());
+    }
+    if value
+        .bytes()
+        .any(|byte| byte == b'\\' || byte == b'\'' || byte < 0x20 || byte == 0x7f)
+    {
+        let mut hex = String::with_capacity(value.len() * 2 + 38);
+        hex.push_str("CAST(0x");
+        for byte in value.as_bytes() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex.push_str(" AS CHAR CHARACTER SET utf8mb4)");
+        return Ok(hex);
+    }
+    Ok(format!("'{value}'"))
 }
 
 async fn export_network_sql(
@@ -1781,7 +1969,7 @@ async fn mysql_dump_objects(
     );
     if let Some(name) = table {
         sql.push_str(" AND table_name = ");
-        sql.push_str(&sql_string_literal(name));
+        sql.push_str(&mysql_sql_string_literal(name)?);
     }
     sql.push_str(" ORDER BY table_type, table_name");
     let rows = connection
@@ -1895,8 +2083,13 @@ fn mysql_dump_value(
         },
         Value::Int(number) => write!(out, "{number}").map_err(|e| e.to_string()),
         Value::UInt(number) => write!(out, "{number}").map_err(|e| e.to_string()),
-        Value::Float(number) => write!(out, "{number:?}").map_err(|e| e.to_string()),
-        Value::Double(number) => write!(out, "{number:?}").map_err(|e| e.to_string()),
+        Value::Float(number) if number.is_finite() => {
+            write!(out, "{number:?}").map_err(|e| e.to_string())
+        }
+        Value::Double(number) if number.is_finite() => {
+            write!(out, "{number:?}").map_err(|e| e.to_string())
+        }
+        Value::Float(_) | Value::Double(_) => out.write_all(b"NULL").map_err(|e| e.to_string()),
         Value::Date(year, month, day, hour, minute, second, micros) => mysql_dump_string(
             out,
             mysql_datetime_text(*year, *month, *day, *hour, *minute, *second, *micros).as_bytes(),
@@ -1997,7 +2190,13 @@ async fn mysql_export_sql_with_progress(
         if total_tables > 0 { if let Some(report) = progress.as_ref() { report(0, total_tables, None); } }
         let mut out = create_dump_writer(path)?;
         match table {
-            Some(name) => out.write_all(format!("-- Luna Mux dump: {name}\n-- Triggers, routines and events are not included.\n\n").as_bytes()),
+            Some(name) => out.write_all(
+                format!(
+                    "-- Luna Mux dump: {}\n-- Triggers, routines and events are not included.\n\n",
+                    sanitize_sql_comment_line(name)
+                )
+                .as_bytes(),
+            ),
             None => out.write_all(b"-- Luna Mux database dump\n-- Schema first, then data. Triggers, routines and events are not included.\n\n"),
         }.map_err(|e| e.to_string())?;
         out.write_all(b"SET NAMES utf8mb4;\n\n").map_err(|e| e.to_string())?;
@@ -2024,6 +2223,19 @@ async fn mysql_export_sql_with_progress(
     outcome
 }
 
+static POSTGRES_NATIVE_TLS: OnceLock<Result<tokio_postgres_rustls::MakeRustlsConnect, String>> =
+    OnceLock::new();
+
+fn cached_postgres_native_tls() -> Result<tokio_postgres_rustls::MakeRustlsConnect, String> {
+    POSTGRES_NATIVE_TLS
+        .get_or_init(|| {
+            tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
+                .map(|(tls, _)| tls)
+                .map_err(|_| "系统证书加载失败".to_string())
+        })
+        .clone()
+}
+
 async fn postgres_client(
     config: &DatabaseConnectionConfig,
 ) -> Result<(tokio_postgres::Client, ConnectionTask), String> {
@@ -2042,13 +2254,15 @@ async fn postgres_client(
     if let Some(password) = config.password.as_deref() {
         settings.password(password);
     }
+    if config.read_only {
+        settings.options("-c default_transaction_read_only=on");
+    }
     if config.ssl_enabled {
         settings.ssl_mode(tokio_postgres::config::SslMode::Require);
     }
     let connect = async {
         if config.ssl_enabled {
-            let (tls, _) = tokio_postgres_rustls::MakeRustlsConnect::with_native_certs()
-                .map_err(|_| "系统证书加载失败".to_string())?;
+            let tls = cached_postgres_native_tls()?;
             let (client, connection) = settings.connect(tls).await.map_err(|e| e.to_string())?;
             Ok::<_, String>((
                 client,
@@ -2180,6 +2394,9 @@ async fn postgres_dump_objects(
         "SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = current_schema()",
     );
     if let Some(name) = table {
+        if name.bytes().any(|byte| byte == 0) {
+            return Err("表名不能包含空字符".into());
+        }
         sql.push_str(" AND table_name = ");
         sql.push_str(&sql_string_literal(name));
     }
@@ -2442,7 +2659,13 @@ async fn postgres_export_sql_with_progress(
     }
     let mut out = create_dump_writer(path)?;
     match table {
-        Some(name) => out.write_all(format!("-- Luna Mux dump: {name}\n-- Triggers, functions, ownership and grants are not included.\n\n").as_bytes()),
+        Some(name) => out.write_all(
+            format!(
+                "-- Luna Mux dump: {}\n-- Triggers, functions, ownership and grants are not included.\n\n",
+                sanitize_sql_comment_line(name)
+            )
+            .as_bytes(),
+        ),
         None => out.write_all(b"-- Luna Mux database dump\n-- Tables first, then data, then indexes, constraints and views.\n-- Triggers, functions, ownership and grants are not included.\n\n"),
     }.map_err(|e| e.to_string())?;
     out.write_all(b"SET client_encoding = 'UTF8';\n\n")
@@ -2641,6 +2864,10 @@ mod tests {
             }
             assert_eq!(data.first(), Some(&3));
             let sql = String::from_utf8_lossy(&data[1..]);
+            if sql.eq_ignore_ascii_case("SET SESSION TRANSACTION READ ONLY") {
+                packet(&mut stream, 1, &[0, 0, 0, 2, 0, 0, 0]).await;
+                continue;
+            }
             let values = if sql.contains("@@max_allowed_packet") {
                 vec![Some("67108864"), Some("28800")]
             } else if sql.contains("column_comment") {
@@ -2925,7 +3152,8 @@ mod tests {
     #[tokio::test]
     async fn mysql_late_errors_after_row_budget_are_not_reported_as_success() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let config = network_config(DatabaseDriver::Mysql, listener.local_addr().unwrap().port());
+        let mut config = network_config(DatabaseDriver::Mysql, listener.local_addr().unwrap().port());
+        config.read_only = false;
         let server = tokio::spawn(mysql_rows_server(listener, false, Some(501), true));
         let error = execute_network(config, "SELECT 1; SELECT 1/0", 500)
             .await
@@ -2941,10 +3169,11 @@ mod tests {
     async fn postgres_late_errors_and_write_batches_are_consumed_to_completion() {
         for ending in ["error", "complete"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let config = network_config(
+            let mut config = network_config(
                 DatabaseDriver::Postgres,
                 listener.local_addr().unwrap().port(),
             );
+            config.read_only = false;
             let server = tokio::spawn(postgres_rows_server(listener, vec![Some("1")], 700, ending));
             let sql = "BEGIN; UPDATE users SET id=1; SELECT id FROM users; COMMIT";
             let result = execute_network(config, sql, 500).await;
@@ -2958,6 +3187,28 @@ mod tests {
             let sent = server.await.unwrap();
             assert_eq!(sent.trim_end_matches('\0'), sql);
         }
+    }
+
+    #[test]
+    fn backend_read_only_enforcement_blocks_writes_and_bypasses() {
+        assert!(enforce_read_only_sql("SELECT * FROM users LIMIT 10", &DatabaseDriver::Postgres).is_ok());
+        assert!(enforce_read_only_sql("SHOW TABLES", &DatabaseDriver::Mysql).is_ok());
+        assert!(enforce_read_only_sql("UPDATE users SET id = 1", &DatabaseDriver::Postgres).is_err());
+        assert!(enforce_read_only_sql("SELECT 1; DROP TABLE users", &DatabaseDriver::Postgres).is_err());
+        assert!(enforce_read_only_sql("/*!50000 DROP TABLE users */", &DatabaseDriver::Mysql).is_err());
+        assert!(enforce_read_only_sql("COPY users TO PROGRAM 'id'", &DatabaseDriver::Postgres).is_err());
+        assert!(enforce_read_only_sql("DO $$ BEGIN DELETE FROM users; END $$", &DatabaseDriver::Postgres).is_err());
+        assert!(enforce_read_only_sql("SELECT * FROM users FOR UPDATE", &DatabaseDriver::Postgres).is_err());
+        assert!(enforce_read_only_sql("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d", &DatabaseDriver::Postgres).is_err());
+        assert!(is_safe_sqlite_data_type("TEXT"));
+        assert!(is_safe_sqlite_data_type("VARCHAR(255)"));
+        assert!(is_safe_sqlite_data_type("DECIMAL(10, 2)"));
+        assert!(!is_safe_sqlite_data_type("TEXT CHECK (1=1)"));
+        assert!(!is_safe_sqlite_data_type("TEXT DEFAULT (load_extension('x'))"));
+        assert_eq!(mysql_sql_string_literal("posts").unwrap(), "'posts'");
+        assert!(mysql_sql_string_literal("a\\' OR 1=1 --").unwrap().starts_with("CAST(0x"));
+        assert_eq!(sql_string_literal("user's"), "'user''s'");
+        assert_eq!(sql_string_literal("a\\'b"), "E'a\\\\''b'");
     }
 
     #[test]
@@ -4451,7 +4702,7 @@ mod tests {
             DatabaseDriver::Postgres,
             listener.local_addr().unwrap().port(),
         );
-        let server = tokio::spawn(postgres_dump_server(listener));
+        let _server = tokio::spawn(postgres_dump_server(listener));
         let path = dump_path("postgres");
         let export = postgres_export_sql(config, &path, None, false)
             .await

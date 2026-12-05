@@ -392,14 +392,31 @@ fn http_probe(endpoint: &str, token: &str, mcp: bool) -> Result<String, (&'stati
         .map_err(|e| ("endpoint_write_failed", e.to_string()))?;
     let mut response = Vec::new();
     let mut buffer = [0_u8; 8192];
+    let mut expected_total_len: Option<usize> = None;
     loop {
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(size) => {
                 response.extend_from_slice(&buffer[..size]);
+                if expected_total_len.is_none()
+                    && let Some(header_end) = response
+                        .windows(4)
+                        .position(|value| value == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&response[..header_end]);
+                    for line in headers.lines().skip(1) {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                            && let Ok(content_length) = value.trim().parse::<usize>()
+                        {
+                            expected_total_len =
+                                Some((header_end + 4).saturating_add(content_length));
+                            break;
+                        }
+                    }
+                }
                 if response.len() >= 32 * 1024
-                    || (response.windows(4).any(|value| value == b"\r\n\r\n")
-                        && response.contains(&b'}'))
+                    || expected_total_len.is_some_and(|total| response.len() >= total)
                 {
                     break;
                 }
@@ -416,6 +433,11 @@ fn http_probe(endpoint: &str, token: &str, mcp: bool) -> Result<String, (&'stati
         }
     }
     let text = String::from_utf8_lossy(&response);
+    if mcp
+        && let Some(session_id) = extract_header_value(&text, "mcp-session-id")
+    {
+        close_mcp_probe_session(address, host, port, path, token, &session_id);
+    }
     let status = text
         .lines()
         .next()
@@ -544,9 +566,45 @@ fn remote_log_check(name: &str, log: &str) -> DoctorRuntimeCheck {
     }
 }
 
+fn extract_header_value(response: &str, header_name: &str) -> Option<String> {
+    let head = response.split("\r\n\r\n").next().unwrap_or(response);
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case(header_name)
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn close_mcp_probe_session(
+    address: SocketAddr,
+    host: &str,
+    port: u16,
+    path: &str,
+    token: &str,
+    session_id: &str,
+) {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(500)) else {
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let request = format!(
+        "DELETE {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {session_id}\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(request.as_bytes());
+    let mut drain = [0_u8; 512];
+    let _ = stream.read(&mut drain);
+}
+
 fn redact_log_line(line: &str) -> String {
     let mut redacted = line.to_string();
-    for marker in ["lmxh_", "lmxb_", "lmxbm_", "Bearer "] {
+    for marker in ["lmxh_", "lmxb_", "lmxbm_", "lmxlm_", "lmx_"] {
         loop {
             let Some(start) = redacted.find(marker) else {
                 break;
@@ -558,6 +616,38 @@ fn redact_log_line(line: &str) -> String {
                 .map(|offset| start + offset)
                 .unwrap_or(redacted.len());
             redacted.replace_range(start..end, "<redacted>");
+        }
+    }
+    let mut search_from = 0;
+    while search_from < redacted.len() {
+        let lower = redacted[search_from..].to_ascii_lowercase();
+        let Some(relative) = lower.find("bearer ") else {
+            break;
+        };
+        let prefix_start = search_from + relative;
+        let token_start = prefix_start + "bearer ".len();
+        let mut cursor = token_start;
+        while let Some(ch) = redacted[cursor..].chars().next() {
+            if ch.is_whitespace() {
+                cursor += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if cursor >= redacted.len() {
+            break;
+        }
+        let end = redacted[cursor..]
+            .find(|character: char| {
+                character.is_whitespace() || matches!(character, '"' | '\'' | ',' | ';')
+            })
+            .map(|offset| cursor + offset)
+            .unwrap_or(redacted.len());
+        if end > cursor {
+            redacted.replace_range(cursor..end, "<redacted>");
+            search_from = cursor + "<redacted>".len();
+        } else {
+            search_from = token_start;
         }
     }
     redacted
@@ -856,10 +946,9 @@ fn endpoint_status(endpoint: &str) -> Result<(), String> {
 
 #[cfg(windows)]
 fn check_wsl_distributions(filter: Option<&str>) -> AgentCheck {
-    let output = match crate::local_pty_backend::windows_no_window_command("wsl.exe")
-        .args(["--list", "--quiet"])
-        .output()
-    {
+    let mut command = crate::local_pty_backend::windows_no_window_command("wsl.exe");
+    command.args(["--list", "--quiet"]);
+    let output = match crate::agent_command::run_bounded_bytes(command, Duration::from_secs(5)) {
         Ok(output) => output,
         Err(error) => {
             return AgentCheck {
@@ -869,7 +958,7 @@ fn check_wsl_distributions(filter: Option<&str>) -> AgentCheck {
             };
         }
     };
-    if !output.status.success() {
+    if !output.success {
         return AgentCheck {
             name: "wsl_distributions".into(),
             status: "warn".into(),
@@ -974,14 +1063,13 @@ fn check_wsl_interop_executable(filter: Option<&str>) -> AgentCheck {
 
 #[cfg(windows)]
 fn wsl_distributions(filter: Option<&str>) -> Result<Vec<String>, String> {
-    let output = match crate::local_pty_backend::windows_no_window_command("wsl.exe")
-        .args(["--list", "--quiet"])
-        .output()
-    {
+    let mut command = crate::local_pty_backend::windows_no_window_command("wsl.exe");
+    command.args(["--list", "--quiet"]);
+    let output = match crate::agent_command::run_bounded_bytes(command, Duration::from_secs(5)) {
         Ok(output) => output,
         Err(error) => return Err(format!("wsl.exe unavailable: {error}")),
     };
-    if !output.status.success() {
+    if !output.success {
         return Err(wsl_failure_detail(&output.stderr, &output.stdout));
     }
     let distributions = parse_wsl_distributions(&output.stdout, filter);
@@ -997,18 +1085,18 @@ fn probe_wsl_path_exists(distribution: &str, wsl_path: &str) -> Result<bool, Str
         "test -e {}",
         crate::shell_quoting::posix_shell_quote(wsl_path)
     );
-    let output = crate::local_pty_backend::windows_no_window_command("wsl.exe")
-        .args([
-            "--distribution",
-            distribution,
-            "--",
-            "/bin/sh",
-            "-lc",
-            command.as_str(),
-        ])
-        .output()
+    let mut cmd = crate::local_pty_backend::windows_no_window_command("wsl.exe");
+    cmd.args([
+        "--distribution",
+        distribution,
+        "--",
+        "/bin/sh",
+        "-lc",
+        command.as_str(),
+    ]);
+    let output = crate::agent_command::run_bounded_bytes(cmd, Duration::from_secs(5))
         .map_err(|error| format!("failed to run wsl.exe: {error}"))?;
-    Ok(output.status.success())
+    Ok(output.success)
 }
 
 #[cfg(windows)]
@@ -1017,26 +1105,25 @@ fn probe_wsl_windows_executable(distribution: &str, wsl_path: &str) -> Result<()
         "{} wsl-interop-probe",
         crate::shell_quoting::posix_shell_quote(wsl_path)
     );
-    let output = crate::local_pty_backend::windows_no_window_command("wsl.exe")
-        .args([
-            "--distribution",
-            distribution,
-            "--",
-            "/bin/sh",
-            "-lc",
-            command.as_str(),
-        ])
-        .output()
+    let mut cmd = crate::local_pty_backend::windows_no_window_command("wsl.exe");
+    cmd.args([
+        "--distribution",
+        distribution,
+        "--",
+        "/bin/sh",
+        "-lc",
+        command.as_str(),
+    ]);
+    let output = crate::agent_command::run_bounded_bytes(cmd, Duration::from_secs(5))
         .map_err(|error| format!("failed to run wsl.exe: {error}"))?;
-    if output.status.success() {
+    if output.success {
         return Ok(());
     }
 
     let stdout = crate::local_pty_backend::decode_windows_command_output(&output.stdout);
     let stderr = crate::local_pty_backend::decode_windows_command_output(&output.stderr);
     let status = output
-        .status
-        .code()
+        .code
         .map(|code| code.to_string())
         .unwrap_or_else(|| "unknown".into());
     let mut detail = String::new();
@@ -1283,5 +1370,22 @@ mod tests {
             remote_log_check("remote_helper_log", "browser transport=socat port=1234").status,
             "ok"
         );
+    }
+
+    #[test]
+    fn redact_log_line_masks_bearer_and_all_luna_token_prefixes() {
+        let line = "Authorization: Bearer secret_token_123 lmx_aaa lmxlm_bbb lmxh_ccc lmxb_ddd lmxbm_eee";
+        let redacted = redact_log_line(line);
+        assert!(redacted.contains("Authorization: Bearer <redacted>"));
+        for secret in [
+            "secret_token_123",
+            "lmx_aaa",
+            "lmxlm_bbb",
+            "lmxh_ccc",
+            "lmxb_ddd",
+            "lmxbm_eee",
+        ] {
+            assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+        }
     }
 }

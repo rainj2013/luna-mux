@@ -12,14 +12,15 @@ async function start(): Promise<void> {
     ReactDOM.createRoot(document.getElementById('root')!).render(<AgentNotificationWindow />)
     return
   }
-  const [{ App }, { getNativeMenuLabels, I18nProvider, resolveLanguage }, { createTauriApi }] = await Promise.all([
+  const [{ App }, { ErrorBoundary }, { getNativeMenuLabels, I18nProvider, resolveLanguage }, { createTauriApi }] = await Promise.all([
     import('./App'),
+    import('./components/ErrorBoundary'),
     import('./i18n'),
     import('./tauri-api'),
   ])
   function LocalizedApp({ initialLanguage }: { initialLanguage: AppLanguage }): React.JSX.Element {
     const [language, setLanguage] = React.useState(initialLanguage)
-    return <I18nProvider language={language} setLanguage={setLanguage}><App /></I18nProvider>
+    return <ErrorBoundary><I18nProvider language={language} setLanguage={setLanguage}><App /></I18nProvider></ErrorBoundary>
   }
   window.api = await createTauriApi()
   const language = resolveLanguage(await window.api.settings.getLanguage())

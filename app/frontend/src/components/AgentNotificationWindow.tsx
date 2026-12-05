@@ -14,15 +14,22 @@ export function AgentNotificationWindow(): React.JSX.Element {
   const [paused, setPaused] = useState(false)
 
   useEffect(() => {
-    void invoke<UiTheme>('settings_get_ui_theme').then(setTheme).catch((error) => console.warn('Failed to load notification theme', error))
+    let disposed = false
+    void invoke<UiTheme>('settings_get_ui_theme')
+      .then((next) => { if (!disposed) setTheme(next) })
+      .catch((error) => console.warn('Failed to load notification theme', error))
     const stopNotification = listen<ManagedAgentDesktopNotification>('managed-agent:desktop-notification', (event) => {
+      if (disposed) return
       setPaused(false)
       setNotification(event.payload)
     })
-    const stopTheme = listen<UiTheme>('ui-theme:changed', (event) => setTheme(event.payload))
+    const stopTheme = listen<UiTheme>('ui-theme:changed', (event) => {
+      if (!disposed) setTheme(event.payload)
+    })
     return () => {
-      void stopNotification.then((stop) => stop())
-      void stopTheme.then((stop) => stop())
+      disposed = true
+      void stopNotification.then((stop) => stop()).catch(() => {})
+      void stopTheme.then((stop) => stop()).catch(() => {})
     }
   }, [])
 
@@ -75,9 +82,19 @@ export function AgentNotificationWindow(): React.JSX.Element {
     {notification && <article
       className={`agent-notification-card tone-${tone}`}
       onClick={() => void activate()}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          void activate()
+        } else if (event.key === 'Escape') {
+          event.preventDefault()
+          hide()
+        }
+      }}
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
-      role="button"
+      tabIndex={0}
+      role="region"
       aria-label={`${notification.title}: ${notification.body}`}
     >
       <span className="agent-notification-app-icon" aria-hidden="true">

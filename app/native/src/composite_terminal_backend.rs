@@ -26,11 +26,7 @@ impl CompositeTerminalBackend {
     }
 
     fn local_runtime(&self, runtime_id: &str) -> TerminalBackendResult<bool> {
-        Ok(self
-            .local
-            .list()?
-            .into_iter()
-            .any(|runtime| runtime.runtime_id == runtime_id))
+        self.local.contains_runtime(runtime_id)
     }
 }
 

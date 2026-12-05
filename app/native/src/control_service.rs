@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -40,6 +41,8 @@ use crate::tunnels::TunnelManager;
 pub const AGENT_SFTP_ENABLED_SETTING: &str = "agentSftpEnabled";
 
 const EVENT_CAPACITY: usize = 2048;
+const IDEMPOTENCY_CAPACITY: usize = 1024;
+const IDEMPOTENCY_TTL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 pub struct ControlEventBuffer {
@@ -59,7 +62,10 @@ impl ControlEventBuffer {
         resource: Option<crate::control_contract::ControlResourceRef>,
         payload: serde_json::Value,
     ) {
-        let mut inner = self.inner.lock().expect("control event buffer lock");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let sequence = inner.next_sequence;
         inner.next_sequence = inner.next_sequence.saturating_add(1);
         inner.events.push_back(ControlEvent {
@@ -109,7 +115,10 @@ impl ControlEventBuffer {
     }
 
     fn read(&self, from_sequence: u64, limit: usize) -> ControlEventReadResult {
-        let inner = self.inner.lock().expect("control event buffer lock");
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let earliest_sequence = inner
             .events
             .front()
@@ -169,11 +178,42 @@ struct IdempotencySignature {
 }
 
 enum IdempotencyEntry {
-    InFlight(IdempotencySignature),
+    InFlight {
+        signature: IdempotencySignature,
+        created_at: Instant,
+    },
     Complete {
         signature: IdempotencySignature,
         response: ControlResponse,
+        completed_at: Instant,
     },
+}
+
+fn prune_idempotency_entries(entries: &mut HashMap<(String, String, String), IdempotencyEntry>) {
+    let now = Instant::now();
+    entries.retain(|_, entry| match entry {
+        IdempotencyEntry::InFlight { created_at, .. } => {
+            now.saturating_duration_since(*created_at) <= IDEMPOTENCY_TTL
+        }
+        IdempotencyEntry::Complete { completed_at, .. } => {
+            now.saturating_duration_since(*completed_at) <= IDEMPOTENCY_TTL
+        }
+    });
+    while entries.len() >= IDEMPOTENCY_CAPACITY {
+        let oldest_completed = entries
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                IdempotencyEntry::Complete { completed_at, .. } => Some((key.clone(), *completed_at)),
+                IdempotencyEntry::InFlight { .. } => None,
+            })
+            .min_by_key(|(_, completed_at)| *completed_at)
+            .map(|(key, _)| key);
+        if let Some(key) = oldest_completed {
+            entries.remove(&key);
+        } else {
+            break;
+        }
+    }
 }
 
 type IdempotencyCacheKey = (String, String, String);
@@ -572,7 +612,10 @@ impl InProcessControlService {
     }
 
     pub fn set_luna_mcp(&self, luna_mcp: Arc<LunaMcpService>) {
-        *self.luna_mcp.write().expect("luna mcp diagnostics lock") = Some(luna_mcp);
+        *self
+            .luna_mcp
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(luna_mcp);
     }
 
     pub fn event_buffer(&self) -> Arc<ControlEventBuffer> {
@@ -584,24 +627,27 @@ impl InProcessControlService {
         key: &IdempotencyCacheKey,
         signature: &IdempotencySignature,
     ) -> ControlResult<Option<ControlResponse>> {
-        let entries = self
+        let mut entries = self
             .idempotent_results
             .lock()
             .map_err(|_| internal_error("控制幂等状态锁已损坏"))?;
+        prune_idempotency_entries(&mut entries);
         match entries.get(key) {
             None => Ok(None),
             Some(IdempotencyEntry::Complete {
                 signature: existing,
                 response,
+                ..
             }) if existing == signature => Ok(Some(response.clone())),
-            Some(IdempotencyEntry::InFlight(existing)) if existing == signature => {
-                Err(ControlError {
-                    code: ControlErrorCode::Conflict,
-                    message: "相同幂等请求正在执行".into(),
-                    retryable: true,
-                    details: Some(json!({ "status": "inFlight" })),
-                })
-            }
+            Some(IdempotencyEntry::InFlight {
+                signature: existing,
+                ..
+            }) if existing == signature => Err(ControlError {
+                code: ControlErrorCode::Conflict,
+                message: "相同幂等请求正在执行".into(),
+                retryable: true,
+                details: Some(json!({ "status": "inFlight" })),
+            }),
             Some(_) => Err(ControlError {
                 code: ControlErrorCode::Conflict,
                 message: "幂等键已绑定到不同的资源或参数".into(),
@@ -620,23 +666,32 @@ impl InProcessControlService {
             .idempotent_results
             .lock()
             .map_err(|_| internal_error("控制幂等状态锁已损坏"))?;
+        prune_idempotency_entries(&mut entries);
         match entries.get(key) {
             None => {
-                entries.insert(key.clone(), IdempotencyEntry::InFlight(signature.clone()));
+                entries.insert(
+                    key.clone(),
+                    IdempotencyEntry::InFlight {
+                        signature: signature.clone(),
+                        created_at: Instant::now(),
+                    },
+                );
                 Ok(None)
             }
             Some(IdempotencyEntry::Complete {
                 signature: existing,
                 response,
+                ..
             }) if existing == signature => Ok(Some(response.clone())),
-            Some(IdempotencyEntry::InFlight(existing)) if existing == signature => {
-                Err(ControlError {
-                    code: ControlErrorCode::Conflict,
-                    message: "相同幂等请求正在执行".into(),
-                    retryable: true,
-                    details: Some(json!({ "status": "inFlight" })),
-                })
-            }
+            Some(IdempotencyEntry::InFlight {
+                signature: existing,
+                ..
+            }) if existing == signature => Err(ControlError {
+                code: ControlErrorCode::Conflict,
+                message: "相同幂等请求正在执行".into(),
+                retryable: true,
+                details: Some(json!({ "status": "inFlight" })),
+            }),
             Some(_) => Err(ControlError {
                 code: ControlErrorCode::Conflict,
                 message: "幂等键已绑定到不同的资源或参数".into(),
@@ -652,22 +707,25 @@ impl InProcessControlService {
         signature: IdempotencySignature,
         response: ControlResponse,
     ) {
-        self.idempotent_results
+        let mut entries = self
+            .idempotent_results
             .lock()
-            .expect("control idempotency lock")
-            .insert(
-                key,
-                IdempotencyEntry::Complete {
-                    signature,
-                    response,
-                },
-            );
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_idempotency_entries(&mut entries);
+        entries.insert(
+            key,
+            IdempotencyEntry::Complete {
+                signature,
+                response,
+                completed_at: Instant::now(),
+            },
+        );
     }
 
     fn idempotency_forget(&self, key: &IdempotencyCacheKey) {
         self.idempotent_results
             .lock()
-            .expect("control idempotency lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(key);
     }
 
@@ -1483,9 +1541,7 @@ impl LunaControlService for InProcessControlService {
                     ControlCallerKind::Ui | ControlCallerKind::Internal
                 )
             {
-                if let Some(approval_id) = request.approval_id.as_deref() {
-                    self.approvals.consume(caller, &request, approval_id)?;
-                } else {
+                if request.approval_id.is_none() {
                     let approval = self.approvals.request(caller, &request)?;
                     self.events.record_control_event(
                         "control.approval.requested",
@@ -1511,6 +1567,21 @@ impl LunaControlService for InProcessControlService {
                     self.idempotency_reserve(cache_key, &idempotency_signature)?
                 {
                     return Ok(response);
+                }
+            }
+            if descriptor.approval == ControlApprovalRequirement::User
+                && !agent_sftp
+                && !matches!(
+                    caller.kind,
+                    ControlCallerKind::Ui | ControlCallerKind::Internal
+                )
+                && let Some(approval_id) = request.approval_id.as_deref()
+            {
+                if let Err(error) = self.approvals.consume(caller, &request, approval_id) {
+                    if let Some(cache_key) = idempotency_cache_key.as_ref() {
+                        self.idempotency_forget(cache_key);
+                    }
+                    return Err(error);
                 }
             }
             let execution: ControlResult<serde_json::Value> = async {
@@ -1554,12 +1625,27 @@ impl LunaControlService for InProcessControlService {
                     "diagnostics.run" => {
                         let arguments: DiagnosticsRunArguments = parse_arguments(&request)?;
                         let filter = arguments.filter.filter(|value| !value.trim().is_empty());
+                        let unrestricted = matches!(
+                            caller.kind,
+                            ControlCallerKind::Ui | ControlCallerKind::Internal
+                        ) || caller.can_access_any(
+                            &ControlResourceKind::Application,
+                            &ControlAccess::Read,
+                        );
                         let pane_titles = self
                             .database
                             .list_mux_panes(None)
                             .map(|panes| {
                                 panes
                                     .into_iter()
+                                    .filter(|pane| {
+                                        unrestricted
+                                            || caller.has_access(
+                                                &ControlResourceKind::MuxSession,
+                                                Some(&pane.mux_session_id),
+                                                &ControlAccess::Read,
+                                            )
+                                    })
                                     .map(|pane| (pane.id, pane.title))
                                     .collect::<HashMap<_, _>>()
                             })
@@ -1570,6 +1656,14 @@ impl LunaControlService for InProcessControlService {
                             .map(|sessions| {
                                 sessions
                                     .into_iter()
+                                    .filter(|session| {
+                                        unrestricted
+                                            || caller.has_access(
+                                                &ControlResourceKind::MuxSession,
+                                                Some(&session.id),
+                                                &ControlAccess::Read,
+                                            )
+                                    })
                                     .map(|session| (session.id, session.name))
                                     .collect::<HashMap<_, _>>()
                             })
@@ -1578,6 +1672,14 @@ impl LunaControlService for InProcessControlService {
                             .agent_hooks
                             .snapshots()
                             .into_iter()
+                            .filter(|snapshot| {
+                                unrestricted
+                                    || caller.has_access(
+                                        &ControlResourceKind::MuxSession,
+                                        Some(&snapshot.context.mux_session_id),
+                                        &ControlAccess::Read,
+                                    )
+                            })
                             .map(|snapshot| {
                                 let adapter = crate::agent_adapters::adapter_id_for_profile(
                                     &snapshot.context.launch_profile_id,
@@ -1627,13 +1729,23 @@ impl LunaControlService for InProcessControlService {
                                         }
                                     })
                                 })?;
+                                if !unrestricted
+                                    && !caller.has_access(
+                                        &ControlResourceKind::MuxSession,
+                                        Some(&context.mux_session_id),
+                                        &ControlAccess::Read,
+                                    )
+                                {
+                                    return None;
+                                }
+                                let pane_title = pane_titles.get(&context.pane_id).cloned();
                                 Some(crate::doctor::DoctorRuntimeInput {
                                     runtime_id: runtime.runtime_id.clone(),
                                     target_id: runtime.target_id.clone(),
                                     title: runtime.title.clone(),
                                     status: format!("{:?}", runtime.status),
                                     pane_id: Some(context.pane_id),
-                                    pane_title: None,
+                                    pane_title,
                                     mux_session_id: Some(context.mux_session_id),
                                     hook_endpoint: self.agent_hooks.endpoint().ok(),
                                     hook_token: self

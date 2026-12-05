@@ -14,7 +14,9 @@ export function sqlIdentifier(name: string, driver: DatabaseDriver): string {
 export function sqlTextLiteral(value: string, driver: DatabaseDriver): string {
   // MySQL treats a backslash as an escape character unless NO_BACKSLASH_ESCAPES is set,
   // so a Windows path or JSON payload would otherwise lose characters.
-  const escaped = driver === 'mysql' ? value.replaceAll('\\', '\\\\').replaceAll("'", "''") : value.replaceAll("'", "''")
+  const escaped = driver === 'mysql'
+    ? value.replaceAll('\\', '\\\\').replaceAll('\0', '\\0').replaceAll("'", "''")
+    : value.replaceAll("'", "''")
   return `'${escaped}'`
 }
 
@@ -45,8 +47,15 @@ export function databaseInsertSql(table: string, columns: string[], rows: unknow
 // source table as the INSERT target; expressions, joins, and SELECTs without FROM use a neutral
 // name that the user can replace in the generated SQL before importing it.
 export function queryResultTarget(statement: string): string {
-  const withoutComments = statement.replace(/--[^\r\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ')
-  const match = withoutComments.match(/\bfrom\s+(?:(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))(?:\s*\.\s*(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*)))?)/i)
-  const candidate = match ? (match[4] ?? match[5] ?? match[6] ?? match[1] ?? match[2] ?? match[3]) : undefined
+  const sanitized = statement
+    .replace(/--[^\r\n]*/g, ' ')
+    .replace(/#[^\r\n]*/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/'(?:''|\\.|[^'\\])*'/g, "''")
+  if (/\bjoin\b/i.test(sanitized)) return 'query_result'
+  const match = sanitized.match(/\bfrom\s+(?:(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|([A-Za-z_][A-Za-z0-9_$]*))(?:\s*\.\s*(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`|([A-Za-z_][A-Za-z0-9_$]*)))?)/i)
+  const candidate = match
+    ? (match[4]?.replaceAll('""', '"') ?? match[5]?.replaceAll('``', '`') ?? match[6] ?? match[1]?.replaceAll('""', '"') ?? match[2]?.replaceAll('``', '`') ?? match[3])
+    : undefined
   return candidate?.trim() || 'query_result'
 }

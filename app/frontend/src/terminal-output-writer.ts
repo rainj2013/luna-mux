@@ -319,8 +319,7 @@ export function createTerminalOutputWriter(term: Terminal): TerminalOutputWriter
     if (performance.now() < interactiveUntil) {
       if (scheduledFrame) cancelAnimationFrame(scheduledFrame)
       scheduledFrame = 0
-      if (scheduledTimer) window.clearTimeout(scheduledTimer)
-      scheduledTimer = window.setTimeout(flush, 0)
+      if (!scheduledTimer) scheduledTimer = window.setTimeout(flush, 0)
       return
     }
     if (!scheduledFrame) scheduledFrame = requestAnimationFrame(flush)

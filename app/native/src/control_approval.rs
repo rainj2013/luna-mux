@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use chrono::{DateTime, Utc};
@@ -18,7 +18,7 @@ const APPROVAL_TTL: Duration = Duration::from_secs(5 * 60);
 struct ApprovalRecord {
     approval: ControlApproval,
     arguments: serde_json::Value,
-    expires_at: SystemTime,
+    expires_at: Instant,
     idempotency_key: Option<String>,
     decision: tokio::sync::watch::Sender<ControlApprovalStatus>,
     waiters: usize,
@@ -35,16 +35,17 @@ impl ControlApprovalPolicy {
         caller: &ControlCaller,
         request: &ControlRequest,
     ) -> ControlResult<ControlApproval> {
-        let now = SystemTime::now();
-        let expires_at = now + APPROVAL_TTL;
+        let now_wall = SystemTime::now();
+        let now_monotonic = Instant::now();
+        let expires_at = now_monotonic + APPROVAL_TTL;
         let approval = ControlApproval {
             approval_id: format!("approval_{}", Uuid::new_v4().simple()),
             caller_id: caller.caller_id.clone(),
             caller_kind: caller.kind.clone(),
             operation: request.operation.clone(),
             resource: request.resource.clone(),
-            requested_at: timestamp(now),
-            expires_at: timestamp(expires_at),
+            requested_at: timestamp(now_wall),
+            expires_at: timestamp(now_wall + APPROVAL_TTL),
             status: ControlApprovalStatus::Pending,
             resolved_at: None,
         };
@@ -55,7 +56,14 @@ impl ControlApprovalPolicy {
         for record in approvals.values_mut() {
             expire(record);
         }
-        approvals.retain(|_, record| record.waiters > 0 || record.expires_at > now);
+        approvals.retain(|_, record| {
+            record.waiters > 0
+                || (record.expires_at > now_monotonic
+                    && matches!(
+                        record.approval.status,
+                        ControlApprovalStatus::Pending | ControlApprovalStatus::Approved
+                    ))
+        });
         if let Some(existing) = matching_transfer(&approvals, caller, request)? {
             return Ok(existing);
         }
@@ -134,10 +142,7 @@ impl ControlApprovalPolicy {
             record.waiters += 1;
             (
                 record.decision.subscribe(),
-                record
-                    .expires_at
-                    .duration_since(SystemTime::now())
-                    .unwrap_or_default(),
+                record.expires_at.saturating_duration_since(Instant::now()),
             )
         };
         let _waiter = ApprovalWaiter {
@@ -170,8 +175,11 @@ impl ControlApprovalPolicy {
                 if let Some(record) = approvals.get_mut(approval_id) {
                     if matches!(
                         record.approval.status,
-                        ControlApprovalStatus::Pending | ControlApprovalStatus::Approved
+                        ControlApprovalStatus::Approved | ControlApprovalStatus::Consumed
                     ) {
+                        return Ok(());
+                    }
+                    if record.approval.status == ControlApprovalStatus::Pending {
                         record.approval.status = ControlApprovalStatus::Expired;
                         record.approval.resolved_at = Some(timestamp(SystemTime::now()));
                         record.decision.send_replace(ControlApprovalStatus::Expired);
@@ -237,6 +245,7 @@ impl ControlApprovalPolicy {
             || record.approval.operation != request.operation
             || record.approval.resource != request.resource
             || record.arguments != request.arguments
+            || record.idempotency_key != request.idempotency_key
         {
             return Err(ControlError {
                 code: ControlErrorCode::ApprovalDenied,
@@ -307,7 +316,7 @@ fn expire(record: &mut ApprovalRecord) {
     if record.approval.status == ControlApprovalStatus::Pending
         || record.approval.status == ControlApprovalStatus::Approved
     {
-        if SystemTime::now() > record.expires_at {
+        if Instant::now() > record.expires_at {
             record.approval.status = ControlApprovalStatus::Expired;
             record.approval.resolved_at = Some(timestamp(SystemTime::now()));
             record.decision.send_replace(ControlApprovalStatus::Expired);
@@ -529,7 +538,7 @@ mod tests {
             .unwrap()
             .get_mut(&ticket.approval_id)
             .unwrap()
-            .expires_at = SystemTime::now() + Duration::from_millis(20);
+            .expires_at = Instant::now() + Duration::from_millis(20);
         let error = policy
             .wait_for_transfer(&agent, &request, &ticket.approval_id)
             .await

@@ -260,10 +260,15 @@ impl TerminalBackend for InProcessSshTerminalBackend {
             managed_agent_command(request.managed_agent.as_ref(), &runtime.runtime_id, command)
         });
         let initial_input = initial_shell_input(request.cwd.as_deref(), command.as_deref());
-        self.runtimes
-            .write()
-            .map_err(|_| "SSH Runtime 状态锁已损坏")?
-            .insert(
+        {
+            let mut runtimes = self
+                .runtimes
+                .write()
+                .map_err(|_| "SSH Runtime 状态锁已损坏")?;
+            if runtimes.contains_key(&runtime.runtime_id) {
+                return Err("终端 Runtime ID 已存在".into());
+            }
+            runtimes.insert(
                 runtime.runtime_id.clone(),
                 RuntimeRecord {
                     runtime: runtime.clone(),
@@ -276,6 +281,7 @@ impl TerminalBackend for InProcessSshTerminalBackend {
                     close_requested: false,
                 },
             );
+        }
         self.emit(TerminalRuntimeEvent::Status(TerminalRuntimeStatusEvent {
             runtime: runtime.clone(),
         }));
@@ -291,15 +297,21 @@ impl TerminalBackend for InProcessSshTerminalBackend {
             runtime.runtime_id.clone(),
         );
         if let Err(error) = result {
-            self.runtimes
-                .write()
-                .expect("SSH runtime lock")
-                .remove(&runtime.runtime_id);
+            if let Ok(mut runtimes) = self.runtimes.write() {
+                runtimes.remove(&runtime.runtime_id);
+            }
             return Err(error);
         }
-        self.sessions
+        if let Err(error) = self
+            .sessions
             .resize(&runtime.runtime_id, request.cols, request.rows)
-            .await?;
+            .await
+        {
+            if let Ok(mut runtimes) = self.runtimes.write() {
+                runtimes.remove(&runtime.runtime_id);
+            }
+            return Err(error);
+        }
         Ok(self
             .runtimes
             .read()

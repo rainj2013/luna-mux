@@ -44,7 +44,6 @@ use crate::{
     luna_mcp::{LunaMcpService, MCP_AUTHORIZATION_ENV},
     models::*,
     product,
-    runtime_env::{self, RuntimeEnvironment},
     sessions::SessionManager,
     shell_quoting::posix_shell_quote,
     ssh_config,
@@ -58,6 +57,8 @@ use crate::{
     transfers::TransferManager,
     tunnels::{TunnelManager, validate_dynamic_bind_address},
 };
+#[cfg(windows)]
+use crate::runtime_env::{self, RuntimeEnvironment};
 
 const LUNA_REMOTE_CONNECTION_ARCHIVE_FORMAT: &str = "luna-remote-connections";
 const LEGACY_CONNECTION_ARCHIVE_FORMAT: &str = "ssh-client-connections";
@@ -1243,9 +1244,6 @@ pub async fn terminal_runtime_create(
             };
             request
                 .launch_environment
-                .insert("LUNA_MUX_HOOK_ENDPOINT".into(), endpoint);
-            request
-                .launch_environment
                 .insert("LUNA_MUX_HOOK_AUTHORIZATION".into(), token);
             if let Some((_, mcp_token)) = mcp {
                 request
@@ -1513,7 +1511,7 @@ where
                 }
             }
             Err(_) => {
-                last_error = Some(format!("{label}: ????"));
+                last_error = Some(format!("{label}: 超时"));
                 if attempt < 3 {
                     tokio::time::sleep(std::time::Duration::from_millis(300 * attempt as u64))
                         .await;
@@ -1521,7 +1519,7 @@ where
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| format!("{label}: ????")))
+    Err(last_error.unwrap_or_else(|| format!("{label}: 超时")))
 }
 
 async fn remote_setup_optional<T, F, Fut>(operation: F) -> Option<T>
@@ -1754,6 +1752,10 @@ async fn setup_remote_manual_agent_shims(
                 browser_credentials_file: Some(&environment_file),
                 existing_developer_instructions: existing_developer_instructions.as_deref(),
             })?;
+            let launch_settings = state.db.get_setting(
+                agent_profiles::AGENT_LAUNCH_SETTINGS_KEY,
+                agent_profiles::AgentLaunchSettings::default(),
+            );
             let script = if adapter == agent_adapters::DSH_TUI_ADAPTER_ID {
                 let bin = remote_helper
                     .rsplit_once('/')
@@ -1766,25 +1768,17 @@ async fn setup_remote_manual_agent_shims(
                     &format!("set -a; . {}; set +a", posix_shell_quote(&environment_file)),
                 )
             } else if adapter == agent_adapters::AGY_ADAPTER_ID {
-                let settings = state.db.get_setting(
-                    agent_profiles::AGENT_LAUNCH_SETTINGS_KEY,
-                    agent_profiles::AgentLaunchSettings::default(),
-                );
                 crate::agy_adapter::remote_manual_posix_script(
                     &posix_shell_quote(real_command),
                     &remote_helper,
                     &environment_file,
-                    settings.agy_yolo,
+                    launch_settings.agy_yolo,
                 )
             } else {
-                let settings = state.db.get_setting(
-                    agent_profiles::AGENT_LAUNCH_SETTINGS_KEY,
-                    agent_profiles::AgentLaunchSettings::default(),
-                );
                 let enabled = match adapter {
-                    "codex" => settings.codex_yolo,
-                    "claude-code" => settings.claude_code_yolo,
-                    "agy" => settings.agy_yolo,
+                    "codex" => launch_settings.codex_yolo,
+                    "claude-code" => launch_settings.claude_code_yolo,
+                    "agy" => launch_settings.agy_yolo,
                     _ => false,
                 };
                 let launch = format!(
@@ -2320,14 +2314,13 @@ pub fn managed_agents_set_notification_focus(
     pane_id: Option<String>,
     terminal_visible: bool,
 ) {
-    *state
-        .agent_notification_focus
-        .lock()
-        .expect("agent notification focus lock") = AgentNotificationFocus {
-        mux_session_id,
-        pane_id,
-        terminal_visible,
-    };
+    if let Ok(mut focus) = state.agent_notification_focus.lock() {
+        *focus = AgentNotificationFocus {
+            mux_session_id,
+            pane_id,
+            terminal_visible,
+        };
+    }
 }
 
 #[tauri::command]
@@ -2926,18 +2919,22 @@ pub fn files_home() -> String {
         .into_owned()
 }
 #[tauri::command]
-pub fn files_roots() -> Vec<String> {
-    #[cfg(windows)]
-    {
-        (b'A'..=b'Z')
-            .map(|letter| format!("{}:\\", letter as char))
-            .filter(|path| Path::new(path).is_dir())
-            .collect()
-    }
-    #[cfg(not(windows))]
-    {
-        vec![String::from("/")]
-    }
+pub async fn files_roots() -> Vec<String> {
+    tokio::task::spawn_blocking(|| {
+        #[cfg(windows)]
+        {
+            (b'A'..=b'Z')
+                .map(|letter| format!("{}:\\", letter as char))
+                .filter(|path| Path::new(path).is_dir())
+                .collect()
+        }
+        #[cfg(not(windows))]
+        {
+            vec![String::from("/")]
+        }
+    })
+    .await
+    .unwrap_or_default()
 }
 #[tauri::command]
 pub fn files_parent_local(path: String) -> String {
@@ -3365,19 +3362,23 @@ fn default_luna_remote_database_path() -> Option<PathBuf> {
 }
 
 #[tauri::command]
-pub fn bookmarks_discover_luna_remote_sources() -> Vec<LunaRemoteSource> {
-    default_luna_remote_database_path()
-        .filter(|path| path.is_file())
-        .and_then(|path| {
-            Database::read_luna_remote_snapshot(&path)
-                .ok()
-                .map(|snapshot| LunaRemoteSource {
-                    path: snapshot.path,
-                    source_modified_at: snapshot.source_modified_at,
-                })
-        })
-        .into_iter()
-        .collect()
+pub async fn bookmarks_discover_luna_remote_sources() -> Vec<LunaRemoteSource> {
+    tokio::task::spawn_blocking(|| {
+        default_luna_remote_database_path()
+            .filter(|path| path.is_file())
+            .and_then(|path| {
+                Database::read_luna_remote_snapshot(&path)
+                    .ok()
+                    .map(|snapshot| LunaRemoteSource {
+                        path: snapshot.path,
+                        source_modified_at: snapshot.source_modified_at,
+                    })
+            })
+            .into_iter()
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn store_luna_remote_preview(
@@ -3410,12 +3411,25 @@ fn store_luna_remote_preview(
 }
 
 #[tauri::command]
-pub fn bookmarks_preview_luna_remote(
-    state: State<AppState>,
+pub async fn bookmarks_preview_luna_remote(
+    state: State<'_, AppState>,
     path: String,
 ) -> Result<LunaRemoteImportPreview, String> {
-    let path = PathBuf::from(path);
-    let snapshot = Database::read_luna_remote_snapshot(&path)?;
+    let requested = PathBuf::from(&path);
+    let default_allowed = default_luna_remote_database_path()
+        .is_some_and(|default_path| default_path == requested);
+    let explicitly_allowed = state
+        .allowed_imports
+        .lock()
+        .ok()
+        .is_some_and(|allowed| allowed.contains(&requested));
+    if !default_allowed && !explicitly_allowed {
+        return Err("请先通过文件选择框选择 Luna Remote 数据库文件".into());
+    }
+    let snapshot =
+        tokio::task::spawn_blocking(move || Database::read_luna_remote_snapshot(&requested))
+            .await
+            .map_err(|error| error.to_string())??;
     store_luna_remote_preview(&state, snapshot)
 }
 
@@ -3804,7 +3818,10 @@ pub fn ai_diagnostics_clear(state: State<AppState>) {
     state.ai_diagnostics.clear();
 }
 #[tauri::command]
-pub async fn settings_choose_terminal_background(app: AppHandle) -> Option<String> {
+pub async fn settings_choose_terminal_background(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -3813,37 +3830,48 @@ pub async fn settings_choose_terminal_background(app: AppHandle) -> Option<Strin
         .pick_file(move |path| {
             let _ = sender.send(path);
         });
-    selected_path(receiver.await.ok().flatten())
+    let chosen = selected_path(receiver.await.ok().flatten());
+    if let Some(path) = chosen.as_ref()
+        && let Ok(mut allowed) = state.allowed_imports.lock()
+    {
+        if allowed.len() >= 64 {
+            allowed.clear();
+        }
+        allowed.insert(PathBuf::from(path));
+    }
+    Ok(chosen)
 }
 #[tauri::command]
-pub fn settings_load_terminal_background(path: String) -> Result<String, String> {
-    let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > 25 * 1024 * 1024 {
-        return Err("背景图片必须是不超过 25 MB 的文件".into());
-    }
-    image::ImageReader::open(&path)
-        .map_err(|e| e.to_string())?
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?
-        .decode()
-        .map_err(|e| e.to_string())?;
-    let mime = match Path::new(&path)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        _ => "image/jpeg",
-    };
-    Ok(format!(
-        "data:{mime};base64,{}",
-        STANDARD.encode(fs::read(path).map_err(|e| e.to_string())?)
-    ))
+pub async fn settings_load_terminal_background(path: String) -> Result<String, String> {
+    let requested = PathBuf::from(&path);
+    tokio::task::spawn_blocking(move || {
+        let metadata = fs::metadata(&requested).map_err(|e| e.to_string())?;
+        if !metadata.is_file() || metadata.len() > 25 * 1024 * 1024 {
+            return Err("背景图片必须是不超过 25 MB 的文件".into());
+        }
+        let bytes = fs::read(&requested).map_err(|e| e.to_string())?;
+        image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?
+            .decode()
+            .map_err(|e| e.to_string())?;
+        let mime = match requested
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            _ => "image/jpeg",
+        };
+        Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -4056,10 +4084,13 @@ pub async fn deployments_execute(
             .map(|value| if value.0.is_empty() { "/" } else { value.0 })
             .unwrap_or(".")
             .to_string();
+        let Some(local_path) = entry.local_path.as_ref() else {
+            continue;
+        };
         groups
             .entry(parent)
             .or_default()
-            .push(entry.local_path.clone().unwrap());
+            .push(local_path.clone());
     }
     let mut tasks = Vec::new();
     for (destination_directory, source_paths) in groups {

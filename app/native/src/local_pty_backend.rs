@@ -37,7 +37,6 @@ const LOCAL_TARGET_PREFIX: &str = "local:";
 const POWERSHELL_TARGET: &str = "local:powershell";
 const POWERSHELL5_TARGET: &str = "local:powershell5";
 const WSL_TARGET_PREFIX: &str = "local:wsl:";
-#[cfg(windows)]
 const LOCAL_PTY_READER_DRAIN_TIMEOUT_MS: u64 = 750;
 const MACOS_SHELL_TARGET: &str = "local:macos-shell";
 const XTERM_256COLOR: &str = "xterm-256color";
@@ -120,7 +119,6 @@ fn record_screen_recovery(
     );
 }
 
-#[cfg(windows)]
 fn local_pty_reader_drain_timeout() -> Option<std::time::Duration> {
     Some(std::time::Duration::from_millis(
         LOCAL_PTY_READER_DRAIN_TIMEOUT_MS,
@@ -138,6 +136,7 @@ struct RuntimeRecord {
     process_group_id: Option<i32>,
     paused: AtomicBool,
     close_requested: AtomicBool,
+    child_exited: AtomicBool,
     reader_abandoned: AtomicBool,
     reader_done: AtomicBool,
     /// Set once when a poisoned output mutex is first seen, so the failure is
@@ -158,6 +157,14 @@ impl InProcessLocalPtyTerminalBackend {
             event_sink: Arc::new(RwLock::new(None)),
             input_diagnostics: RwLock::new(None),
         })
+    }
+
+    pub fn contains_runtime(&self, runtime_id: &str) -> Result<bool, String> {
+        Ok(self
+            .runtimes
+            .read()
+            .map_err(|_| "本地 Runtime 状态锁已损坏")?
+            .contains_key(runtime_id))
     }
 
     pub fn set_input_diagnostics(&self, diagnostics: Arc<TerminalInputDiagnostics>) {
@@ -370,7 +377,7 @@ impl InProcessLocalPtyTerminalBackend {
                                     break;
                                 };
                                 let before = output.screen_recoveries();
-                                let event = output.push(&reader_runtime_id, text.clone());
+                                let event = output.push(&reader_runtime_id, text);
                                 record_screen_recovery(
                                     &output,
                                     &reader_runtime_id,
@@ -472,6 +479,7 @@ impl InProcessLocalPtyTerminalBackend {
         }
         thread::spawn(move || {
             let status = child.wait().ok();
+            record.child_exited.store(true, Ordering::Release);
             if let Some(diagnostics) = &diagnostics {
                 diagnostics.record_runtime_event(
                     &runtime_id,
@@ -585,8 +593,8 @@ impl InProcessLocalPtyTerminalBackend {
             let cursor = record
                 .output
                 .lock()
-                .expect("local output lock")
-                .next_cursor();
+                .map(|output| output.next_cursor())
+                .unwrap_or(0);
             (runtime.clone(), reason, cursor)
         };
         Self::emit_to_sink(
@@ -1041,14 +1049,21 @@ impl TerminalBackend for InProcessLocalPtyTerminalBackend {
             process_group_id,
             paused: AtomicBool::new(false),
             close_requested: AtomicBool::new(false),
+            child_exited: AtomicBool::new(false),
             reader_abandoned: AtomicBool::new(false),
             reader_done: AtomicBool::new(false),
             output_poison_reported: AtomicBool::new(false),
         });
-        self.runtimes
-            .write()
-            .map_err(|_| "本地 Runtime 状态锁已损坏")?
-            .insert(runtime.runtime_id.clone(), record);
+        {
+            let mut runtimes = self
+                .runtimes
+                .write()
+                .map_err(|_| "本地 Runtime 状态锁已损坏")?;
+            if runtimes.contains_key(&runtime.runtime_id) {
+                return Err("终端 Runtime ID 已存在".into());
+            }
+            runtimes.insert(runtime.runtime_id.clone(), record);
+        }
         self.emit(TerminalRuntimeEvent::Status(TerminalRuntimeStatusEvent {
             runtime: runtime.clone(),
         }));
@@ -1073,14 +1088,7 @@ impl TerminalBackend for InProcessLocalPtyTerminalBackend {
             .get(&runtime.runtime_id)
             .cloned()
             .ok_or_else(|| "本地 Runtime 不存在".to_string())?;
-        #[cfg(windows)]
-        let reader_drain_timeout = if request.target_id.starts_with(WSL_TARGET_PREFIX) {
-            local_pty_reader_drain_timeout()
-        } else {
-            None
-        };
-        #[cfg(not(windows))]
-        let reader_drain_timeout = None;
+        let reader_drain_timeout = local_pty_reader_drain_timeout();
         Self::spawn_worker(
             runtime.runtime_id.clone(),
             record,
@@ -1272,8 +1280,9 @@ impl TerminalBackend for InProcessLocalPtyTerminalBackend {
         }
         record.close_requested.store(true, Ordering::Release);
         record.paused.store(false, Ordering::Release);
+        let already_exited = record.child_exited.load(Ordering::Acquire);
         #[cfg(windows)]
-        if let Some(process_id) = record.process_id {
+        if !already_exited && let Some(process_id) = record.process_id {
             let status = windows_no_window_command("taskkill")
                 .args(["/PID", &process_id.to_string(), "/T", "/F"])
                 .stdin(std::process::Stdio::null())
@@ -1293,12 +1302,18 @@ impl TerminalBackend for InProcessLocalPtyTerminalBackend {
             }
         }
         #[cfg(target_os = "macos")]
-        if let Some(process_group_id) = record.process_group_id {
+        if !already_exited
+            && let Some(process_group_id) = record.process_group_id
+            && process_group_id > 0
+        {
             // portable-pty starts the shell as a new session leader; kill the whole
             // group so background commands do not survive closing their pane.
             unsafe {
                 libc::killpg(process_group_id, libc::SIGKILL);
             }
+        }
+        if already_exited {
+            return Ok(());
         }
         let kill_result = record
             .killer

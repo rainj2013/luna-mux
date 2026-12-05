@@ -279,6 +279,9 @@ async fn connect_upstream_proxy(
 async fn run_proxy(underscore_tool_names: bool) -> Result<(), String> {
     let endpoint = std::env::var("LUNA_MUX_MCP_ENDPOINT")
         .map_err(|_| "缺少 LUNA_MUX_MCP_ENDPOINT".to_string())?;
+    if !crate::runtime_env::is_loopback_http_endpoint(&endpoint) {
+        return Err("LUNA_MUX_MCP_ENDPOINT 必须指向本机回环地址".into());
+    }
     let token = std::env::var(MCP_AUTHORIZATION_ENV)
         .map_err(|_| format!("缺少 {MCP_AUTHORIZATION_ENV}"))?;
     let (proxy, upstream_task) =
@@ -304,24 +307,26 @@ pub(crate) async fn bridge_remote_luna_mcp<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut preamble = Vec::with_capacity(128);
-    loop {
-        if preamble.len() >= 512 {
-            return Err("远程 Luna MCP 认证信息过长".into());
+    let preamble = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut preamble = Vec::with_capacity(128);
+        loop {
+            if preamble.len() >= 512 {
+                return Err("远程 Luna MCP 认证信息过长".to_string());
+            }
+            let byte = stream.read_u8().await.map_err(|error| error.to_string())?;
+            if byte == b'\n' {
+                break;
+            }
+            if byte != b'\r' {
+                preamble.push(byte);
+            }
         }
-        let byte = tokio::time::timeout(Duration::from_secs(5), stream.read_u8())
-            .await
-            .map_err(|_| "远程 Luna MCP 认证超时".to_string())?
-            .map_err(|error| error.to_string())?;
-        if byte == b'\n' {
-            break;
-        }
-        if byte != b'\r' {
-            preamble.push(byte);
-        }
-    }
+        Ok(preamble)
+    })
+    .await
+    .map_err(|_| "远程 Luna MCP 认证超时".to_string())??;
     let expected = format!("{REMOTE_LUNA_MCP_BRIDGE_PREAMBLE}{expected_token}");
-    if preamble != expected.as_bytes() {
+    if !crate::runtime_env::constant_time_eq(&preamble, expected.as_bytes()) {
         return Err("远程 Luna MCP 认证失败".into());
     }
     let (proxy, upstream_task) =

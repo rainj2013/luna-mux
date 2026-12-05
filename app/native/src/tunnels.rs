@@ -5,6 +5,7 @@ use std::{
 };
 
 use fast_socks5::{
+    Socks5Command,
     server::{AcceptAuthentication, Config, DenyAuthentication, Socks5Socket},
     util::target_addr::TargetAddr,
 };
@@ -12,15 +13,15 @@ use tauri::{AppHandle, Emitter};
 use tokio::{
     io::{AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{models::*, sessions::SessionManager};
 
 struct ActiveTunnel {
     summary: Mutex<TunnelSummary>,
-    cancel: Mutex<Option<oneshot::Sender<()>>>,
+    cancel: CancellationToken,
     remote_binding: Option<(String, u16)>,
 }
 
@@ -91,7 +92,7 @@ impl TunnelManager {
             error: None,
             removed: false,
         };
-        let (sender, receiver) = oneshot::channel();
+        let cancel = CancellationToken::new();
         let (active, task) = match profile.forward_type {
             PortForwardType::Remote => {
                 let (assigned, channels) = self
@@ -107,12 +108,12 @@ impl TunnelManager {
                 running.status = TunnelStatus::Running;
                 let active = Arc::new(ActiveTunnel {
                     summary: Mutex::new(running.clone()),
-                    cancel: Mutex::new(Some(sender)),
+                    cancel: cancel.clone(),
                     remote_binding: Some((profile.bind_address, assigned)),
                 });
                 let manager = self.clone();
                 let active_task = active.clone();
-                let task = async move { manager.run_remote(active_task, channels, receiver).await }
+                let task = async move { manager.run_remote(active_task, channels, cancel).await }
                     .boxed();
                 (active, task)
             }
@@ -127,7 +128,7 @@ impl TunnelManager {
                 running.status = TunnelStatus::Running;
                 let active = Arc::new(ActiveTunnel {
                     summary: Mutex::new(running.clone()),
-                    cancel: Mutex::new(Some(sender)),
+                    cancel: cancel.clone(),
                     remote_binding: None,
                 });
                 let manager = self.clone();
@@ -135,7 +136,7 @@ impl TunnelManager {
                 let dynamic = profile.forward_type == PortForwardType::Dynamic;
                 let task = async move {
                     manager
-                        .run_local(active_task, listener, receiver, dynamic)
+                        .run_local(active_task, listener, cancel, dynamic)
                         .await
                 }
                 .boxed();
@@ -198,11 +199,7 @@ impl TunnelManager {
             .lock()
             .map_err(|_| "端口转发列表锁已损坏")?
             .remove(tunnel_id);
-        if let Ok(mut cancel) = active.cancel.lock() {
-            if let Some(sender) = cancel.take() {
-                let _ = sender.send(());
-            }
-        }
+        active.cancel.cancel();
         let remote_result = if let Some((address, port)) = &active.remote_binding {
             self.sessions
                 .cancel_remote_forward(session_id, address.clone(), *port)
@@ -231,42 +228,50 @@ impl TunnelManager {
         self: Arc<Self>,
         active: Arc<ActiveTunnel>,
         listener: TcpListener,
-        mut cancel: oneshot::Receiver<()>,
+        cancel: CancellationToken,
         dynamic: bool,
     ) {
         loop {
             tokio::select! {
-                _ = &mut cancel => break,
+                _ = cancel.cancelled() => break,
                 accepted = listener.accept() => match accepted {
                     Ok((socket, peer)) => {
                         let manager = self.clone();
+                        let conn_cancel = cancel.clone();
                         let summary = active
                             .summary
                             .lock()
-                            .expect("tunnel summary lock")
+                            .unwrap_or_else(|e| e.into_inner())
                             .clone();
                         tauri::async_runtime::spawn(async move {
-                            let result = if dynamic {
-                                manager
-                                    .proxy_dynamic(
-                                        &summary,
-                                        socket,
-                                        peer.ip().to_string(),
-                                        peer.port(),
-                                    )
-                                    .await
-                            } else {
-                                manager
-                                    .proxy_direct(
-                                        &summary,
-                                        socket,
-                                        peer.ip().to_string(),
-                                        peer.port(),
-                                    )
-                                    .await
+                            let fut = async {
+                                if dynamic {
+                                    manager
+                                        .proxy_dynamic(
+                                            &summary,
+                                            socket,
+                                            peer.ip().to_string(),
+                                            peer.port(),
+                                        )
+                                        .await
+                                } else {
+                                    manager
+                                        .proxy_direct(
+                                            &summary,
+                                            socket,
+                                            peer.ip().to_string(),
+                                            peer.port(),
+                                        )
+                                        .await
+                                }
                             };
-                            if let Err(error) = result {
-                                manager.runtime_error(&summary.id, error);
+                            tokio::select! {
+                                _ = conn_cancel.cancelled() => {}
+                                result = fut => {
+                                    if let Err(error) = result {
+                                        eprintln!("Tunnel {} proxied connection ended: {error}", summary.id);
+                                    }
+                                }
                             }
                         });
                     }
@@ -274,10 +279,25 @@ impl TunnelManager {
                         let id = active
                             .summary
                             .lock()
-                            .expect("tunnel summary lock")
+                            .unwrap_or_else(|e| e.into_inner())
                             .id
                             .clone();
                         self.runtime_error(&id, error.to_string());
+                        active.cancel.cancel();
+                        let removed = self
+                            .tunnels
+                            .lock()
+                            .ok()
+                            .and_then(|mut tunnels| tunnels.remove(&id));
+                        if let Some(removed_tunnel) = removed {
+                            let mut summary = removed_tunnel
+                                .summary
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            summary.removed = true;
+                            self.emit(summary);
+                        }
                         break;
                     }
                 }
@@ -322,10 +342,17 @@ impl TunnelManager {
             .set_execute_command(false)
             .set_dns_resolve(false);
         let config = Arc::new(config.with_authentication(AcceptAuthentication::default()));
-        let mut socks = Socks5Socket::new(socket, config)
-            .upgrade_to_socks5()
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut socks = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            Socks5Socket::new(socket, config).upgrade_to_socks5(),
+        )
+        .await
+        .map_err(|_| "SOCKS5 握手超时".to_string())?
+        .map_err(|e| e.to_string())?;
+        if socks.cmd().as_ref() != Some(&Socks5Command::TCPConnect) {
+            let _ = socks.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+            return Err("SOCKS5 仅支持 TCP CONNECT 命令".into());
+        }
         let (target, port) = match socks
             .target_addr()
             .ok_or_else(|| "SOCKS5 请求没有目标地址".to_string())?
@@ -333,10 +360,17 @@ impl TunnelManager {
             TargetAddr::Ip(address) => (address.ip().to_string(), address.port()),
             TargetAddr::Domain(host, port) => (host.clone(), *port),
         };
-        let channel = self
+        let channel = match self
             .sessions
             .direct_tcpip(&summary.session_id, target, port, origin_host, origin_port)
-            .await?;
+            .await
+        {
+            Ok(channel) => channel,
+            Err(error) => {
+                let _ = socks.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return Err(error);
+            }
+        };
         socks
             .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
             .await
@@ -353,21 +387,44 @@ impl TunnelManager {
         self: Arc<Self>,
         active: Arc<ActiveTunnel>,
         mut channels: tokio::sync::mpsc::UnboundedReceiver<russh::Channel<russh::client::Msg>>,
-        mut cancel: oneshot::Receiver<()>,
+        cancel: CancellationToken,
     ) {
         loop {
             tokio::select! {
-                _ = &mut cancel => break,
+                _ = cancel.cancelled() => break,
                 channel = channels.recv() => {
-                    let Some(channel) = channel else { break };
+                    let Some(channel) = channel else {
+                        let id = active
+                            .summary
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .id
+                            .clone();
+                        active.cancel.cancel();
+                        let removed = self
+                            .tunnels
+                            .lock()
+                            .ok()
+                            .and_then(|mut tunnels| tunnels.remove(&id));
+                        if let Some(removed_tunnel) = removed {
+                            let mut summary = removed_tunnel
+                                .summary
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            summary.removed = true;
+                            self.emit(summary);
+                        }
+                        break;
+                    };
                     let summary = active
                         .summary
                         .lock()
-                        .expect("tunnel summary lock")
+                        .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    let manager = self.clone();
+                    let conn_cancel = cancel.clone();
                     tauri::async_runtime::spawn(async move {
-                        let result = async {
+                        let fut = async {
                             let mut socket = TcpStream::connect((
                                 summary.target_host.as_str(),
                                 summary.target_port,
@@ -379,10 +436,14 @@ impl TunnelManager {
                                 .await
                                 .map_err(|error| error.to_string())?;
                             Ok::<(), String>(())
-                        }
-                        .await;
-                        if let Err(error) = result {
-                            manager.runtime_error(&summary.id, error);
+                        };
+                        tokio::select! {
+                            _ = conn_cancel.cancelled() => {}
+                            result = fut => {
+                                if let Err(error) = result {
+                                    eprintln!("Remote tunnel {} proxied connection ended: {error}", summary.id);
+                                }
+                            }
                         }
                     });
                 }
@@ -398,7 +459,7 @@ impl TunnelManager {
             .and_then(|items| items.get(id).cloned());
         if let Some(active) = active {
             let summary = {
-                let mut summary = active.summary.lock().expect("tunnel summary lock");
+                let mut summary = active.summary.lock().unwrap_or_else(|e| e.into_inner());
                 summary.status = TunnelStatus::Error;
                 summary.error = Some(error);
                 summary.clone()

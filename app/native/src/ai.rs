@@ -17,11 +17,42 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_TERMINAL_CONTEXT_CHARS: usize = 16_000;
 
 static BEARER_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid bearer regex")
+    Regex::new(r"(?i)\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{8,}").expect("valid bearer regex")
+});
+static PEM_KEY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    )
+    .expect("valid pem key regex")
+});
+static URL_CREDENTIAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+        .expect("valid url credential regex")
+});
+static PREFIXED_TOKEN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|lmx[a-z]*_[A-Za-z0-9_-]{8,})\b",
+    )
+    .expect("valid prefixed token regex")
+});
+static QUOTED_SECRET_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(^|[^A-Za-z0-9])([A-Za-z0-9_-]*(?:password|passwd|pwd|secret|access[_-]?token|refresh[_-]?token|token|api[_-]?key))(\s*[:=]\s*)(?:"([^"\r\n]+)"|'([^'\r\n]+)')"#,
+    )
+    .expect("valid quoted secret regex")
 });
 static SECRET_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(password|passwd|pwd|secret|access[_-]?token|refresh[_-]?token|token|api[_-]?key)(["']?\s*[:=]\s*)(["']?)([^"'\s,;&}]+)(?:["']?)"#)
-        .expect("valid secret regex")
+    Regex::new(
+        r#"(?i)(^|[^A-Za-z0-9])([A-Za-z0-9_-]*(?:password|passwd|pwd|secret|access[_-]?token|refresh[_-]?token|token|api[_-]?key))(["']?\s*[:=]\s*)(["']?)([^"'\s,;&}]+)(?:["']?)"#,
+    )
+    .expect("valid secret regex")
+});
+static SHARED_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())
 });
 static EMAIL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b([a-z0-9._%+-])[a-z0-9._%+-]*@([a-z0-9.-]+\.[a-z]{2,})\b")
@@ -356,10 +387,15 @@ pub async fn test_settings(
     if model.is_empty() {
         return Err("模型名称不能为空".into());
     }
+    let stored: StoredAiSettings = db.get_setting(SETTINGS_KEY, StoredAiSettings::default());
+    let stored_origin = validate_endpoint(&stored.base_url)
+        .ok()
+        .map(|url| url.origin().ascii_serialization());
+    let same_origin = stored_origin.as_deref() == Some(endpoint.origin().ascii_serialization().as_str());
     let api_key = input
         .api_key
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| db.get_ai_api_key());
+        .or_else(|| if same_origin { db.get_ai_api_key() } else { None });
     let mut body = json!({
         "model": model,
         "messages": [
@@ -490,9 +526,24 @@ fn build_user_content(requirement: &str, terminal_context: Option<&str>) -> Resu
 }
 
 fn redact_terminal_context(context: &str) -> String {
-    let mut redacted = BEARER_PATTERN.replace_all(context, "$1***").into_owned();
+    let mut redacted = PEM_KEY_PATTERN
+        .replace_all(context, "[REDACTED PRIVATE KEY]")
+        .into_owned();
+    redacted = URL_CREDENTIAL_PATTERN
+        .replace_all(&redacted, "$1$2:***@")
+        .into_owned();
+    redacted = BEARER_PATTERN.replace_all(&redacted, "$1***").into_owned();
+    redacted = QUOTED_SECRET_PATTERN
+        .replace_all(&redacted, |captures: &Captures<'_>| {
+            let quote = if captures.get(4).is_some() { "\"" } else { "'" };
+            format!("{}{}{}{}***{}", &captures[1], &captures[2], &captures[3], quote, quote)
+        })
+        .into_owned();
     redacted = SECRET_PATTERN
-        .replace_all(&redacted, "$1$2$3***$3")
+        .replace_all(&redacted, "$1$2$3$4***$4")
+        .into_owned();
+    redacted = PREFIXED_TOKEN_PATTERN
+        .replace_all(&redacted, "***")
         .into_owned();
     redacted = EMAIL_PATTERN
         .replace_all(&redacted, "$1***@$2")
@@ -657,20 +708,17 @@ async fn send_request(
 ) -> Result<(Value, String), String> {
     let diagnostics_id =
         diagnostics.begin(&endpoint, api_key.is_some_and(|key| !key.is_empty()), &body);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|error| {
-            let message = format!("无法初始化 AI 请求：{error}");
-            diagnostics.finish(
-                &diagnostics_id,
-                None,
-                String::new(),
-                String::new(),
-                message.clone(),
-            );
-            message
-        })?;
+    let client = SHARED_HTTP_CLIENT.as_ref().map_err(|error| {
+        let message = format!("无法初始化 AI 请求：{error}");
+        diagnostics.finish(
+            &diagnostics_id,
+            None,
+            String::new(),
+            String::new(),
+            message.clone(),
+        );
+        message
+    })?;
     let mut request = client.post(endpoint).json(&body);
     if let Some(api_key) = api_key.filter(|value| !value.is_empty()) {
         request = request.bearer_auth(api_key);
@@ -1026,6 +1074,22 @@ mod tests {
         assert!(!redacted.contains("hunter2"));
         assert!(!redacted.contains("abcdefghijklmnop"));
         assert!(!redacted.contains("sk-example-secret"));
+
+        let extended = concat!(
+            "OPENAI_API_KEY=sk-proj-1234567890abcdef123456\n",
+            "DB_PASSWORD=\"my secret pass\"\n",
+            "postgres://admin:supersecret@db.internal:5432/prod\n",
+            "Authorization: Basic dXNlcjpwYXNzMTIzNA==\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nabcdef123456\n-----END OPENSSH PRIVATE KEY-----\n",
+            "token=lmxh_secret12345678\n"
+        );
+        let redacted_ext = redact_terminal_context(extended);
+        assert!(!redacted_ext.contains("1234567890abcdef123456"));
+        assert!(!redacted_ext.contains("my secret pass"));
+        assert!(!redacted_ext.contains("supersecret"));
+        assert!(!redacted_ext.contains("dXNlcjpwYXNzMTIzNA=="));
+        assert!(!redacted_ext.contains("abcdef123456"));
+        assert!(!redacted_ext.contains("lmxh_secret12345678"));
     }
 
     #[test]

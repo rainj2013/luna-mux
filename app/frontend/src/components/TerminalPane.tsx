@@ -670,15 +670,15 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     const queuedOutput: Array<Extract<TerminalRuntimeEvent, { type: 'output' }>['payload']> = []
     let queuedOutputSize = 0
     type TerminalOutputPayload = Extract<TerminalRuntimeEvent, { type: 'output' }>['payload']
+    const sharedEncoder = new TextEncoder()
     const outputFromCursor = (payload: TerminalOutputPayload, cursor: number): TerminalOutputPayload | undefined => {
       if (payload.endCursor <= cursor) return undefined
       if (payload.startCursor >= cursor) return payload
       const targetBytes = cursor - payload.startCursor
-      const encoder = new TextEncoder()
       let offset = 0
       let consumedBytes = 0
       for (const character of payload.data) {
-        const characterBytes = encoder.encode(character).length
+        const characterBytes = sharedEncoder.encode(character).length
         if (consumedBytes + characterBytes > targetBytes) break
         consumedBytes += characterBytes
         offset += character.length
@@ -692,6 +692,15 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       }
     }
     const writeOutput = (rawPayload: TerminalOutputPayload): void => {
+      if (rawPayload.startCursor > outputCursor.current && outputCursor.current > 0) {
+        if (queuedOutputSize + rawPayload.data.length <= 2 * 1024 * 1024) {
+          queuedOutput.push(rawPayload)
+          queuedOutputSize += rawPayload.data.length
+        }
+        needsCatchUp = true
+        catchUpOutput()
+        return
+      }
       const payload = outputFromCursor(rawPayload, outputCursor.current)
       if (!payload) {
         // Dropping output that the cursor has already passed is intentional,
@@ -712,16 +721,17 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       if (visibleRef.current && !paused && pendingOutput >= terminalHighWaterMark) {
         paused = true
         recordUiDiagnostic('flowPause', undefined, 0, { reason: 'high-water' })
-        void window.api.terminalRuntimes.flow(payload.runtimeId, true)
+        void window.api.terminalRuntimes.flow(payload.runtimeId, true).catch(() => {})
       }
       writer.write(payload.data, () => {
+        if (disposed) return
         if (userScrolled) term.scrollToLine(scrollAnchor)
         if (runtimeIdRef.current === payload.runtimeId) renderedOutputCursor.current = Math.max(renderedOutputCursor.current, payload.endCursor)
         pendingOutput = Math.max(0, pendingOutput - length)
         if (paused && pendingOutput <= terminalLowWaterMark && runtimeIdRef.current) {
           paused = false
           recordUiDiagnostic('flowResume', undefined, 0, { reason: 'low-water' })
-          void window.api.terminalRuntimes.flow(runtimeIdRef.current, false)
+          void window.api.terminalRuntimes.flow(runtimeIdRef.current, false).catch(() => {})
         }
       })
     }
@@ -768,13 +778,28 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
           if (!visibleRef.current) needsCatchUp = true
           if (catchUpRuntimeId !== runtimeIdRef.current) needsCatchUp = true
           if (!needsCatchUp) {
-            queuedOutput.sort((left, right) => left.startCursor - right.startCursor)
-            for (const output of queuedOutput) {
-              if (output.runtimeId === runtimeIdRef.current) writeOutput(output)
+            const drained = queuedOutput.splice(0)
+            queuedOutputSize = 0
+            drained.sort((left, right) => left.startCursor - right.startCursor)
+            for (let index = 0; index < drained.length; index += 1) {
+              const output = drained[index]
+              if (!output || output.runtimeId !== runtimeIdRef.current) continue
+              writeOutput(output)
+              if (needsCatchUp || catchingUp) {
+                for (let rest = index + 1; rest < drained.length; rest += 1) {
+                  const remaining = drained[rest]
+                  if (remaining && queuedOutputSize + remaining.data.length <= 2 * 1024 * 1024) {
+                    queuedOutput.push(remaining)
+                    queuedOutputSize += remaining.data.length
+                  }
+                }
+                break
+              }
             }
+          } else {
+            queuedOutput.length = 0
+            queuedOutputSize = 0
           }
-          queuedOutput.length = 0
-          queuedOutputSize = 0
           if (needsCatchUp && visibleRef.current && !catchUpFailed) {
             queueMicrotask(catchUpOutput)
           }
@@ -871,8 +896,9 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
       if (paused && runtimeIdRef.current) {
         // An unpaired resume here would look identical to a low-water resume in
         // the log, even though this one is caused by the pane going away.
+        paused = false
         recordUiDiagnostic('flowResume', undefined, 0, { reason: 'dispose' })
-        void window.api.terminalRuntimes.flow(runtimeIdRef.current, false)
+        void window.api.terminalRuntimes.flow(runtimeIdRef.current, false).catch(() => {})
       }
       pendingRuntimeInput.current.clear()
       for (const pending of pendingImePunctuation) window.clearTimeout(pending.timer)
@@ -927,6 +953,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
           webgl.dispose()
           if (webglAddon.current === webgl) webglAddon.current = null
           element.dataset.renderer = 'dom'
+          outputWriter.current?.wrapRenderer()
+          resyncRendererDefaultSpacing(term, element)
         })
         term.loadAddon(webgl)
         webglAddon.current = webgl
@@ -936,6 +964,8 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
         webglAddon.current?.dispose()
         webglAddon.current = null
         element.dataset.renderer = 'dom'
+        outputWriter.current?.wrapRenderer()
+        resyncRendererDefaultSpacing(term, element)
       }
     }
     if (!visible) return
@@ -967,7 +997,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
     // Recorded through the ref because this effect sits outside the terminal
     // effect's closure; an unlogged resume here hides the pane-inactive state.
     diagnosticRecorder.current?.('flowResume', undefined, 0, { reason: 'pane-inactive' })
-    void window.api.terminalRuntimes.flow(runtimeId, false)
+    void window.api.terminalRuntimes.flow(runtimeId, false).catch(() => {})
   }, [visible, runtimeId])
 
   useEffect(() => {
@@ -984,6 +1014,7 @@ export const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(fu
   useEffect(() => {
     if (!focused) return
     const interceptFind = (event: KeyboardEvent): void => {
+      if (document.querySelector('.modal-backdrop, .help-backdrop')) return
       const commandKey = window.api.platform === 'darwin' ? event.metaKey : event.ctrlKey
       if (!commandKey || event.key.toLowerCase() !== 'f') return
       event.preventDefault()

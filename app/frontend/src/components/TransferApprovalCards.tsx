@@ -3,6 +3,16 @@ import { ArrowRight, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { useI18n } from '../i18n'
 import type { PendingTransferApproval } from '../types'
 
+function sameApprovals(left: PendingTransferApproval[], right: PendingTransferApproval[]): boolean {
+  if (left.length !== right.length) return false
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!
+    const b = right[i]!
+    if (a.approval.approvalId !== b.approval.approvalId || a.approval.expiresAt !== b.approval.expiresAt) return false
+  }
+  return true
+}
+
 export function useTransferApprovals() {
   const [pending, setPending] = useState<PendingTransferApproval[]>([])
   const [busyIds, setBusyIds] = useState<Set<string>>(new Set())
@@ -21,7 +31,10 @@ export function useTransferApprovals() {
       const version = revision.current
       try {
         const requests = await window.api.transferApprovals.list()
-        if (!stopped && version === revision.current) { setPending(requests); setLoadError('') }
+        if (!stopped && version === revision.current) {
+          setPending((current) => (sameApprovals(current, requests) ? current : requests))
+          setLoadError((current) => (current ? '' : current))
+        }
       } catch (cause) {
         if (!stopped) setLoadError(cause instanceof Error ? cause.message : String(cause))
       } finally {
@@ -71,7 +84,7 @@ export function TransferApprovalCards({ state }: { state: TransferApprovalsState
         <p className="transfer-approval-target">{item.targetName}</p>
         <div className="transfer-approval-files">
           <div className="transfer-approval-file-heading"><span>{t('app.transferApprovalSource')}</span><span /><span>{t('app.transferApprovalDestination')}</span></div>
-          {item.request.sourcePaths.map((path, index) => <div className="transfer-approval-file" key={index}><code>{path}</code><ArrowRight size={14} aria-hidden="true" /><code>{item.destinationPaths[index]}</code></div>)}
+          {item.request.sourcePaths.map((path, index) => <div className="transfer-approval-file" key={`${path}:${index}`}><code>{path}</code><ArrowRight size={14} aria-hidden="true" /><code>{item.destinationPaths[index]}</code></div>)}
         </div>
         <p className="transfer-approval-help">{t('app.transferApprovalOnce', { time: new Date(item.approval.expiresAt).toLocaleTimeString() })}</p>
         <div className="dialog-actions">

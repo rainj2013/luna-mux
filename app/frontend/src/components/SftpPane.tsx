@@ -177,7 +177,7 @@ export function SftpPane({ sessionId, bookmarkId, connected, visible, onError, o
     if (!sessionId || !connected) throw new Error(t('sftp.sshSessionIsNotConnected'))
     const key = `${sessionId}\0${path}`
     if (!force) { const pending = remoteInflight.current.get(key); if (pending) return await pending }
-    const request = (async () => { try { return await window.api.files.listRemote(sessionId, path) } catch (error) { if (!errorMessage(error).includes('超时')) throw error; return await window.api.files.listRemote(sessionId, path) } })()
+    const request = (async () => { try { return await window.api.files.listRemote(sessionId, path) } catch (error) { const message = errorMessage(error); if (!message.includes('超时') && !/timed?\s*out/i.test(message)) throw error; return await window.api.files.listRemote(sessionId, path) } })()
     remoteInflight.current.set(key, request)
     try {
       const entries = await request

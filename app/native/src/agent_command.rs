@@ -309,13 +309,33 @@ fn windows_command_names(command: &str) -> Vec<String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct BoundedBytesOutput {
+    pub(crate) success: bool,
+    pub(crate) code: Option<i32>,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
 struct BoundedOutput {
     success: bool,
     stdout: String,
     stderr: String,
 }
 
-fn run_bounded(mut command: Command, timeout: Duration) -> Result<BoundedOutput, String> {
+fn run_bounded(command: Command, timeout: Duration) -> Result<BoundedOutput, String> {
+    let output = run_bounded_bytes(command, timeout)?;
+    Ok(BoundedOutput {
+        success: output.success,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+pub(crate) fn run_bounded_bytes(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<BoundedBytesOutput, String> {
     let root = std::env::temp_dir()
         .join("luna-mux")
         .join("command-discovery");
@@ -337,9 +357,9 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Result<BoundedOutput,
 
     let mut child = command.spawn().map_err(|error| error.to_string())?;
     let deadline = Instant::now() + timeout;
-    let success = loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
                 let _ = child.kill();
@@ -361,18 +381,19 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Result<BoundedOutput,
         }
     };
 
-    let stdout = read_tail(&stdout_path).unwrap_or_default();
-    let stderr = read_tail(&stderr_path).unwrap_or_default();
+    let stdout = read_tail_bytes(&stdout_path).unwrap_or_default();
+    let stderr = read_tail_bytes(&stderr_path).unwrap_or_default();
     let _ = fs::remove_file(stdout_path);
     let _ = fs::remove_file(stderr_path);
-    Ok(BoundedOutput {
-        success,
+    Ok(BoundedBytesOutput {
+        success: status.success(),
+        code: status.code(),
         stdout,
         stderr,
     })
 }
 
-fn read_tail(path: &Path) -> Result<String, String> {
+fn read_tail_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     let length = file.metadata().map_err(|error| error.to_string())?.len();
     if length > OUTPUT_LIMIT {
@@ -383,7 +404,7 @@ fn read_tail(path: &Path) -> Result<String, String> {
     file.take(OUTPUT_LIMIT)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(bytes)
 }
 
 #[cfg(test)]

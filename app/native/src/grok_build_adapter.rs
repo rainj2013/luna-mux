@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::{
-    agent_adapters::{GROK_BUILD_ADAPTER_ID, ManagedAgentLaunch, runtime_root, runtime_shim_root},
+    agent_adapters::{GROK_BUILD_ADAPTER_ID, ManagedAgentLaunch, runtime_shim_root},
     shell_quoting::shell_quote,
     terminal_runtime_contract::TerminalRuntimeContext,
 };
@@ -34,7 +34,7 @@ fn install_with_executable(
     #[cfg(windows)]
     {
         let script = format!(
-            "$env:LUNA_MUX_AGENT_ADAPTER='{}'\r\n$env:LUNA_MUX_AGENT_PROCESS_ID=[guid]::NewGuid().ToString('N')\r\n$forwarder='{}'\r\ntry {{ '{{\"hook_event_name\":\"AgentProcessStart\",\"agent_adapter\":\"{}\"}}' | & $forwarder hook | Out-Null; & '{}' @args; $code=$LASTEXITCODE }} finally {{ '{{\"hook_event_name\":\"AgentProcessExit\",\"agent_adapter\":\"{}\"}}' | & $forwarder hook | Out-Null }}\r\nexit $code\r\n",
+            "$prevAdapter=$env:LUNA_MUX_AGENT_ADAPTER\r\n$prevProcessId=$env:LUNA_MUX_AGENT_PROCESS_ID\r\n$env:LUNA_MUX_AGENT_ADAPTER='{}'\r\n$env:LUNA_MUX_AGENT_PROCESS_ID=[guid]::NewGuid().ToString('N')\r\n$forwarder='{}'\r\n$code=0\r\ntry {{ '{{\"hook_event_name\":\"AgentProcessStart\",\"agent_adapter\":\"{}\"}}' | & $forwarder hook | Out-Null; & '{}' @args; $code=$LASTEXITCODE }} finally {{ '{{\"hook_event_name\":\"AgentProcessExit\",\"agent_adapter\":\"{}\"}}' | & $forwarder hook | Out-Null; if ($null -eq $prevAdapter) {{ Remove-Item Env:LUNA_MUX_AGENT_ADAPTER -ErrorAction SilentlyContinue }} else {{ $env:LUNA_MUX_AGENT_ADAPTER=$prevAdapter }}; if ($null -eq $prevProcessId) {{ Remove-Item Env:LUNA_MUX_AGENT_PROCESS_ID -ErrorAction SilentlyContinue }} else {{ $env:LUNA_MUX_AGENT_PROCESS_ID=$prevProcessId }} }}\r\nexit $code\r\n",
             GROK_BUILD_ADAPTER_ID,
             powershell_literal(&executable.to_string_lossy()),
             GROK_BUILD_ADAPTER_ID,

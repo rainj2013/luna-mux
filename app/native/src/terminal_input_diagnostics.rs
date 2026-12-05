@@ -169,6 +169,7 @@ impl TerminalInputDiagnostics {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn new_detailed(log_dir: PathBuf) -> Self {
         Self::new_with_detail(log_dir, true)
     }

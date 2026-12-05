@@ -3,8 +3,7 @@
   "identifier": "default",
   "description": "Main Luna Mux window permissions",
   "windows": [
-    "main",
-    "agent-notification"
+    "main"
   ],
   "permissions": [
     "core:default",

@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { ArrowRight, Bookmark as BookmarkIcon, Bot, Check, ChevronDown, ChevronRight, CircleHelp, CirclePlus, Columns2, Columns3, Copy, Database as DatabaseIcon, Download, Edit3, ExternalLink, Eye, EyeOff, FileInput, FileJson2, Folder, FolderOpen, FolderPlus, Globe2, Grid2x2, GripVertical, History as HistoryIcon, Image as ImageIcon, Info, KeyRound, Languages, LayoutGrid, Maximize2, Minimize, Minus, Monitor, Moon, Network, Palette, PanelLeftClose, PanelLeftOpen, Play, Plus, Power, Rocket, RotateCcw, Rows2, Rows3, Search, Send, Server, Settings as SettingsIcon, ShieldAlert, Sparkles, Square, SquareTerminal, Star, Stethoscope, Sun, Trash2, TriangleAlert, Upload, WandSparkles, X } from 'lucide-react'
 import { BUNDLED_TERMINAL_FONT, DEFAULT_AI_SETTINGS, DEFAULT_TERMINAL_SETTINGS, type AgentLaunchProfile, type AiCommandHistoryEntry, type AiCommandSuggestion, type AiProvider, type AiRawExchange, type AiRiskAssessment, type AiSettings, type AiSettingsInput, type AiShell, type AiThinkingMode, type AppEvent, type AppIconId, type AppIconSettings, type AppLanguage, type Bookmark, type BookmarkArchivePreview, type BookmarkArchiveSource, type BookmarkInput, type BrowserRuntime, type BrowserTunnel, type ChromeInstallation, type ConflictResolution, type ConnectInput, type DeploymentDiffEntry, type DeploymentProfile, type DoctorCheck, type DoctorCheckStatus, type DoctorManagedAgent, type DoctorReport, type DoctorRuntimeCheck, type HostKeyPrompt, type LunaRemoteImportPreview, type LunaRemoteImportResult, type LunaRemoteSource, type ManagedAgentEvent, type ManagedAgentStatus, type MuxPane, type MuxSession, type MuxSplitNode, type PortForwardProfile, type SessionStatus, type SshConfigPreview, type TerminalRuntime, type TerminalRuntimeEvent, type TerminalSettings, type TerminalTarget, type TransferTask, type TunnelSummary, type UiTheme } from './types'
 import type { AgentBrowserToolProfile } from './types'
 import { discardTerminalSnapshot, TerminalPane, type TerminalPaneHandle } from './components/TerminalPane'
 import { DatabasePane, type DatabasePaneHandle } from './components/DatabasePane'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import type { DatabaseProfile } from './types'
 import { layoutFromPanes, paneIdsInLayout, layoutForPreset, layoutForVisiblePreset, resizeVisibleSplit, type LayoutPreset } from './mux-layout'
 import { databasePaneTarget, parseDatabasePaneTarget } from './database-pane-target'
@@ -231,17 +233,42 @@ export function App(): React.JSX.Element {
   const browserResourceStartInFlightRef = useRef(new Set<string>())
   const terminalTargetsCacheRef = useRef<TerminalTarget[] | null>(null)
 
-  const showToast = (message: string, kind: 'error' | 'success' = 'error'): void => { setToastKind(kind); setToast(message); setTimeout(() => setToast(''), 4500) }
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const confirmationQueueRef = useRef<Array<ConfirmationOptions & { resolve(accepted: boolean): void }>>([])
+  const confirmationRef = useRef<(ConfirmationOptions & { resolve(accepted: boolean): void }) | null>(null)
+  confirmationRef.current = confirmation
+
+  useEffect(() => () => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+  }, [])
+
+  const showToast = (message: string, kind: 'error' | 'success' = 'error'): void => {
+    setToastKind(kind)
+    setToast(message)
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = setTimeout(() => { toastTimerRef.current = null; setToast('') }, 4500)
+  }
   const showError = (message: string): void => showToast(message)
   const refreshChromeInstallation = (): void => {
     setChromeInstallation(undefined)
     void window.api.browserRuntimes.discoverChrome().then(setChromeInstallation).catch(() => setChromeInstallation(null))
   }
-  const confirmAction: ConfirmAction = (options) => new Promise((resolve) => setConfirmation({ ...options, resolve }))
+  const confirmAction: ConfirmAction = (options) => new Promise((resolve) => {
+    const entry = { ...options, resolve }
+    if (!confirmationRef.current) {
+      confirmationRef.current = entry
+      setConfirmation(entry)
+    } else {
+      confirmationQueueRef.current.push(entry)
+    }
+  })
   const resolveConfirmation = (accepted: boolean): void => {
-    if (!confirmation) return
-    confirmation.resolve(accepted)
-    setConfirmation(null)
+    const current = confirmationRef.current
+    if (!current) return
+    current.resolve(accepted)
+    const next = confirmationQueueRef.current.shift() ?? null
+    confirmationRef.current = next
+    setConfirmation(next)
   }
   const openSettings = (section: SettingsSection = 'appearance'): void => { setSettingsInitialSection(section); setSettingsDialog(true) }
   const openPaneLauncher = async (muxSessionId = activeMuxSessionId): Promise<void> => {
@@ -573,16 +600,31 @@ export function App(): React.JSX.Element {
   }), [])
 
   useEffect(() => window.api.onTerminalRuntimeEvent((event: TerminalRuntimeEvent) => {
+    if (event.type === 'output') return
     const runtime = event.type === 'status' ? event.payload.runtime : undefined
     const runtimeId = event.type === 'status' ? event.payload.runtime.runtimeId : event.payload.runtimeId
     if (!runtimeId) return
     if (runtime?.status === 'error' && runtime.targetId.startsWith('ssh-bookmark:') && runtime.error) showError(runtime.error)
-    setTabs((current) => current.map((tab) => {
-      if (tab.runtimeId !== runtimeId) return tab
-      if (event.type === 'status') return { ...tab, status: runtime!.status === 'running' ? 'connected' : runtime!.status === 'error' ? 'error' : runtime!.status === 'exited' ? 'disconnected' : 'connecting', error: runtime!.error }
-      if (event.type === 'exit') return { ...tab, status: event.payload.reason === 'failed' ? 'error' : 'disconnected', error: event.payload.message }
-      return tab
-    }))
+    setTabs((current) => {
+      let changed = false
+      const next = current.map((tab) => {
+        if (tab.runtimeId !== runtimeId) return tab
+        if (event.type === 'status') {
+          const nextStatus: SessionStatus = runtime!.status === 'running' ? 'connected' : runtime!.status === 'error' ? 'error' : runtime!.status === 'exited' ? 'disconnected' : 'connecting'
+          if (tab.status === nextStatus && tab.error === runtime!.error) return tab
+          changed = true
+          return { ...tab, status: nextStatus, error: runtime!.error }
+        }
+        if (event.type === 'exit') {
+          const nextStatus: SessionStatus = event.payload.reason === 'failed' ? 'error' : 'disconnected'
+          if (tab.status === nextStatus && tab.error === event.payload.message) return tab
+          changed = true
+          return { ...tab, status: nextStatus, error: event.payload.message }
+        }
+        return tab
+      })
+      return changed ? next : current
+    })
   }), [])
 
   useEffect(() => window.api.onUiThemeChanged((theme) => {
@@ -1202,7 +1244,7 @@ export function App(): React.JSX.Element {
     try {
       const result = await window.api.bookmarkGroups.delete(group)
       const deleted = new Set(result.deletedBookmarkIds)
-      for (const tab of tabs.filter((item) => deleted.has(item.bookmarkId))) closeTab(tab)
+      for (const tab of tabs.filter((item) => deleted.has(item.bookmarkId))) await closeTab(tab, true)
       setBookmarkGroupNames(result.groups)
       setBookmarks((current) => current.filter((bookmark) => !deleted.has(bookmark.id)))
       setSelectedBookmarkId((current) => deleted.has(current) ? '' : current)
@@ -1243,8 +1285,33 @@ export function App(): React.JSX.Element {
     } catch (error) { showError(errorMessage(error)) }
   }
 
+  const keydownHandlersRef = useRef<{
+    activeMuxSession: MuxSession | undefined
+    activeTab: WorkspaceTab | undefined
+    activeKey: string
+    sessionTabs: WorkspaceTab[]
+    openPaneLauncher: typeof openPaneLauncher
+    splitPane: typeof splitPane
+    restartPane: typeof restartPane
+    closeTab: typeof closeTab
+  } | null>(null)
+  useEffect(() => {
+    keydownHandlersRef.current = {
+      activeMuxSession,
+      activeTab,
+      activeKey,
+      sessionTabs,
+      openPaneLauncher,
+      splitPane,
+      restartPane,
+      closeTab,
+    }
+  })
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
+      const current = keydownHandlersRef.current
+      if (!current) return
       if (event.key === 'F1' && !document.querySelector('.modal-backdrop, .help-backdrop')) {
         event.preventDefault()
         event.stopPropagation()
@@ -1253,41 +1320,41 @@ export function App(): React.JSX.Element {
       }
       if (document.querySelector('.modal-backdrop, .help-backdrop')) return
       const commandKey = window.api.platform === 'darwin' ? event.metaKey : event.ctrlKey
-      if (commandKey && event.shiftKey && event.key.toLowerCase() === 't' && activeMuxSession) {
+      if (commandKey && event.shiftKey && event.key.toLowerCase() === 't' && current.activeMuxSession) {
         event.preventDefault()
         event.stopPropagation()
-        void openPaneLauncher()
+        void current.openPaneLauncher()
         return
       }
-      if (commandKey && event.shiftKey && event.key.toLowerCase() === 'd' && activeTab) {
+      if (commandKey && event.shiftKey && event.key.toLowerCase() === 'd' && current.activeTab) {
         event.preventDefault()
         event.stopPropagation()
-        void splitPane(activeTab, event.altKey ? 'vertical' : 'horizontal')
+        void current.splitPane(current.activeTab, event.altKey ? 'vertical' : 'horizontal')
         return
       }
-      if (commandKey && event.shiftKey && event.key.toLowerCase() === 'r' && activeTab) {
+      if (commandKey && event.shiftKey && event.key.toLowerCase() === 'r' && current.activeTab) {
         event.preventDefault()
         event.stopPropagation()
-        void restartPane(activeTab)
+        void current.restartPane(current.activeTab)
         return
       }
-      if (commandKey && !event.shiftKey && event.key.toLowerCase() === 'w' && activeTab) {
+      if (commandKey && !event.shiftKey && event.key.toLowerCase() === 'w' && current.activeTab) {
         event.preventDefault()
         event.stopPropagation()
-        closeTab(activeTab)
+        void current.closeTab(current.activeTab)
         return
       }
-      if (event.ctrlKey && event.key === 'Tab' && sessionTabs.length > 1) {
+      if (event.ctrlKey && event.key === 'Tab' && current.sessionTabs.length > 1) {
         event.preventDefault()
         event.stopPropagation()
-        const index = sessionTabs.findIndex((tab) => tab.key === activeKey)
+        const index = current.sessionTabs.findIndex((tab) => tab.key === current.activeKey)
         const offset = event.shiftKey ? -1 : 1
-        setActiveKey(sessionTabs[(index + offset + sessionTabs.length) % sessionTabs.length]!.key)
+        setActiveKey(current.sessionTabs[(index + offset + current.sessionTabs.length) % current.sessionTabs.length]!.key)
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [activeBookmark, activeTab, activeKey, sessionTabs, activeMuxSession])
+  }, [])
 
   const saveSettings = async (settings: TerminalSettings, previewImage: string, appIcon: AppIconId, theme: UiTheme, appLanguage: AppLanguage, ai: AiSettingsInput, remoteAgentIntegration: boolean): Promise<void> => {
     try {
@@ -1331,20 +1398,40 @@ export function App(): React.JSX.Element {
     } catch (error) { showError(errorMessage(error)) }
   }
 
+  const menuCommandHandlersRef = useRef({
+    activeBookmark,
+    activeTab,
+    tabsLength: tabs.length,
+    chooseSshConfig,
+    openBookmark,
+    closeTab,
+    openSettings,
+  })
+  menuCommandHandlersRef.current = {
+    activeBookmark,
+    activeTab,
+    tabsLength: tabs.length,
+    chooseSshConfig,
+    openBookmark,
+    closeTab,
+    openSettings,
+  }
+
   useEffect(() => window.api.onEvent((event) => {
     if (event.type !== 'menu-command') return
     const modalOpen = Boolean(document.querySelector('.modal-backdrop, .help-backdrop'))
     if (modalOpen) return
+    const current = menuCommandHandlersRef.current
     if (event.payload === 'new-connection') setBookmarkDialog('new')
-    else if (event.payload === 'import-connections') void chooseSshConfig()
-    else if (event.payload === 'new-session' && activeBookmark) openBookmark(activeBookmark, { newSession: true })
-    else if (event.payload === 'close-tab' && activeTab) closeTab(activeTab)
-    else if (event.payload === 'settings') openSettings()
+    else if (event.payload === 'import-connections') void current.chooseSshConfig()
+    else if (event.payload === 'new-session' && current.activeBookmark) current.openBookmark(current.activeBookmark, { newSession: true })
+    else if (event.payload === 'close-tab' && current.activeTab) void current.closeTab(current.activeTab)
+    else if (event.payload === 'settings') current.openSettings()
     else if (event.payload === 'help') setHelpDialog(true)
-    else if (event.payload === 'show-terminal' && tabs.length) setWorkspaceView('terminal')
-    else if (event.payload === 'show-files' && tabs.length) setWorkspaceView('files')
+    else if (event.payload === 'show-terminal' && current.tabsLength) setWorkspaceView('terminal')
+    else if (event.payload === 'show-files' && current.tabsLength) setWorkspaceView('files')
     else if (event.payload === 'toggle-sidebar') setSidebarCollapsed((collapsed) => !collapsed)
-  }), [activeBookmark, activeTab, tabs, bookmarks])
+  }), [])
 
   const saveSidebarWidth = (width: number): void => {
     const next = clampSidebarWidth(width)
@@ -1637,12 +1724,12 @@ export function App(): React.JSX.Element {
         <div className="session-stack">
           {muxSessions.map((session) => {
             const allPanes = tabs.filter((pane) => pane.muxSessionId === session.id)
+            if (allPanes.length === 0) return null
             const panes = allPanes.filter((pane) => !minimizedPaneIds.has(pane.id))
             const layout = layoutFromPanes(layoutFromPanes(session.layout, allPanes), panes)
-            if (!layout) return null
-            const shown = session.id === activeMuxSessionId && workspaceView === 'terminal'
+            const shown = Boolean(layout) && session.id === activeMuxSessionId && workspaceView === 'terminal'
             const hasBackgroundImage = Boolean(terminalSettings.backgroundImagePath && terminalBackground)
-            return <div key={session.id} hidden={!shown} className={`terminal-workspace ${hasBackgroundImage ? 'has-background-image' : ''}`} style={terminalBackgroundStyle(terminalSettings, terminalBackground)}><MuxLayout node={layout} panes={panes} bookmarks={bookmarkMap} activePaneId={shown ? activeKey : ''} settings={terminalSettings} backgroundImage={terminalBackground} agentAttentionByPane={agentAttentionByPane} activeAgentAdapterByPane={activeAgentAdapterByPane} terminalPaneRefs={terminalPaneRefs} databasePaneRefs={databasePaneRefs} onDatabaseProfileSelected={saveDatabasePaneProfile} onDatabaseConnectionStateChange={(pane, status, error) => setTabs((current) => current.map((item) => item.id === pane.id ? { ...item, status, error } : item))} onFocus={(pane) => { setActiveKey(pane.key); const agent = allAgents.find((item) => item.paneId === pane.id); if (agent) markAgentRead(agent.agentId) }} onTerminalAgentAction={(pane) => { const agent = allAgents.find((item) => item.paneId === pane.id); if (agent) dismissAgentWaitingAttention(agent) }} onRuntimeError={(pane, runtimeId, message) => { setTabs((current) => current.map((item) => item.key === pane.key && item.runtimeId === runtimeId ? { ...item, status: 'error', error: message } : item)); showError(message) }} onReconnect={reconnectPane} onReauthenticate={reauthenticatePane} onSplit={(pane, direction) => void splitPane(pane, direction)} onRename={setPaneRenameDialog} onClose={closeTab} onResize={resizeLayout} onToggleMaximize={(paneId) => setMaximizedPaneId((current) => current === paneId ? '' : paneId)} onMinimize={minimizePane} onOpenSettings={() => openSettings('terminal')} onManageDatabases={() => setDatabaseLibraryDialog(true)} onConfirm={confirmAction} maximizedPaneId={shown ? visibleMaximizedPaneId : ''} /></div>
+            return <SessionWorkspace key={session.id} hidden={!shown} className={`terminal-workspace ${hasBackgroundImage ? 'has-background-image' : ''}`} style={terminalBackgroundStyle(terminalSettings, terminalBackground)} layout={layout} allPanes={allPanes} visiblePanes={panes} bookmarks={bookmarkMap} activePaneId={shown ? activeKey : ''} settings={terminalSettings} backgroundImage={terminalBackground} agentAttentionByPane={agentAttentionByPane} activeAgentAdapterByPane={activeAgentAdapterByPane} terminalPaneRefs={terminalPaneRefs} databasePaneRefs={databasePaneRefs} onDatabaseProfileSelected={saveDatabasePaneProfile} onDatabaseConnectionStateChange={(pane, status, error) => setTabs((current) => current.map((item) => item.id === pane.id ? { ...item, status, error } : item))} onFocus={(pane) => { setActiveKey(pane.key); const agent = allAgents.find((item) => item.paneId === pane.id); if (agent) markAgentRead(agent.agentId) }} onTerminalAgentAction={(pane) => { const agent = allAgents.find((item) => item.paneId === pane.id); if (agent) dismissAgentWaitingAttention(agent) }} onRuntimeError={(pane, runtimeId, message) => { setTabs((current) => current.map((item) => item.key === pane.key && item.runtimeId === runtimeId ? { ...item, status: 'error', error: message } : item)); showError(message) }} onReconnect={reconnectPane} onReauthenticate={reauthenticatePane} onSplit={(pane, direction) => void splitPane(pane, direction)} onRename={setPaneRenameDialog} onClose={closeTab} onResize={resizeLayout} onToggleMaximize={(paneId) => setMaximizedPaneId((current) => current === paneId ? '' : paneId)} onMinimize={minimizePane} onOpenSettings={() => openSettings('terminal')} onManageDatabases={() => setDatabaseLibraryDialog(true)} onConfirm={confirmAction} maximizedPaneId={shown ? visibleMaximizedPaneId : ''} />
           })}
           {!activeMuxSession ? <div className="welcome-state"><div className="welcome-icon"><SquareTerminal size={30} /></div><h2>{t('app.createYourFirstSession')}</h2><div className="welcome-actions"><button className="primary-button" onClick={() => setMuxSessionDialog({ mode: 'create' })}><CirclePlus size={16} />{t('app.newSession')}</button></div></div>
             : sessionTabs.length === 0 && sessionBrowserResources.length === 0 ? <div className="welcome-state"><div className="welcome-icon"><SquareTerminal size={30} /></div><h2>{activeMuxSession.name}</h2>{activeMuxSession.rootPath && <p>{activeMuxSession.rootPath}</p>}<div className="welcome-actions"><button className="primary-button" onClick={() => void openPaneLauncher()}><CirclePlus size={16} />{t('app.addFirstPane')}</button></div></div>
@@ -2120,6 +2207,26 @@ function reorderMuxSessionsByIds(sessions: MuxSession[], ids: string[]): MuxSess
 interface MuxLayoutProps {
   node: MuxSplitNode
   panes: WorkspaceTab[]
+  activePaneId: string
+  agentAttentionByPane: Map<string, AgentAttentionTone>
+  onFocus(pane: WorkspaceTab): void
+  onRename(pane: WorkspaceTab): void
+  onSplit(pane: WorkspaceTab, direction: 'horizontal' | 'vertical'): void
+  onClose(pane: WorkspaceTab): void
+  onResize(path: string, ratio: number, persist: boolean): void
+  onToggleMaximize(paneId: string): void
+  onMinimize(pane: WorkspaceTab): void
+  maximizedPaneId: string
+  path?: string
+}
+
+interface SessionWorkspaceProps {
+  hidden: boolean
+  className: string
+  style: React.CSSProperties
+  layout: MuxSplitNode | null | undefined
+  allPanes: WorkspaceTab[]
+  visiblePanes: WorkspaceTab[]
   bookmarks: Map<string, Bookmark>
   activePaneId: string
   settings: TerminalSettings
@@ -2145,26 +2252,95 @@ interface MuxLayoutProps {
   onManageDatabases(): void
   onConfirm: ConfirmAction
   maximizedPaneId: string
-  path?: string
 }
 
-function MuxLayout({ node, panes, bookmarks, activePaneId, settings, backgroundImage, agentAttentionByPane, activeAgentAdapterByPane, terminalPaneRefs, databasePaneRefs, onDatabaseProfileSelected, onDatabaseConnectionStateChange, onFocus, onTerminalAgentAction, onRuntimeError, onReconnect, onReauthenticate, onSplit, onRename, onClose, onResize, onToggleMaximize, onMinimize, onOpenSettings, onManageDatabases, onConfirm, maximizedPaneId, path = '' }: MuxLayoutProps): React.JSX.Element | null {
+// Mounts each pane once into a stable detached host element and reparents that host into the
+// active layout slot in useLayoutEffect so splitting, closing siblings, minimizing, or switching
+// layout presets never unmounts live terminals or DB runtimes.
+function SessionWorkspace({ hidden, className, style, layout, allPanes, visiblePanes, bookmarks, activePaneId, settings, backgroundImage, agentAttentionByPane, activeAgentAdapterByPane, terminalPaneRefs, databasePaneRefs, onDatabaseProfileSelected, onDatabaseConnectionStateChange, onFocus, onTerminalAgentAction, onRuntimeError, onReconnect, onReauthenticate, onSplit, onRename, onClose, onResize, onToggleMaximize, onMinimize, onOpenSettings, onManageDatabases, onConfirm, maximizedPaneId }: SessionWorkspaceProps): React.JSX.Element {
   const { t } = useI18n()
+  const workspaceRef = useRef<HTMLDivElement | null>(null)
+  const fallbackHostRef = useRef<HTMLDivElement | null>(null)
+  const paneHostsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const visiblePaneIds = useMemo(() => new Set(visiblePanes.map((pane) => pane.id)), [visiblePanes])
+
+  const getPaneHost = (paneId: string): HTMLDivElement => {
+    let host = paneHostsRef.current.get(paneId)
+    if (!host) {
+      host = document.createElement('div')
+      host.className = 'pane-portal-host'
+      paneHostsRef.current.set(paneId, host)
+    }
+    return host
+  }
+
+  useLayoutEffect(() => {
+    const workspace = workspaceRef.current
+    const fallbackHost = fallbackHostRef.current
+    const slotMap = new Map<string, HTMLDivElement>()
+    if (workspace) {
+      for (const slot of workspace.querySelectorAll<HTMLDivElement>('[data-pane-slot]')) {
+        const slotPaneId = slot.dataset.paneSlot
+        if (slotPaneId) slotMap.set(slotPaneId, slot)
+      }
+    }
+    const activeIds = new Set(allPanes.map((pane) => pane.id))
+    for (const pane of allPanes) {
+      const host = paneHostsRef.current.get(pane.id)
+      const target = slotMap.get(pane.id) ?? fallbackHost
+      if (host && target && host.parentElement !== target) {
+        target.appendChild(host)
+      }
+    }
+    for (const [paneId, host] of paneHostsRef.current) {
+      if (!activeIds.has(paneId)) {
+        host.remove()
+        paneHostsRef.current.delete(paneId)
+      }
+    }
+  }, [layout, allPanes, visiblePanes, maximizedPaneId, hidden])
+
+  useEffect(() => () => {
+    for (const host of paneHostsRef.current.values()) {
+      host.remove()
+    }
+    paneHostsRef.current.clear()
+  }, [])
+
+  return <div hidden={hidden} ref={workspaceRef} className={className} style={style}>
+    {layout && <MuxLayout node={layout} panes={visiblePanes} activePaneId={activePaneId} agentAttentionByPane={agentAttentionByPane} onFocus={onFocus} onRename={onRename} onSplit={onSplit} onClose={onClose} onResize={onResize} onToggleMaximize={onToggleMaximize} onMinimize={onMinimize} maximizedPaneId={maximizedPaneId} />}
+    <div hidden aria-hidden="true" ref={fallbackHostRef} />
+    {allPanes.map((pane) => {
+      const host = getPaneHost(pane.id)
+      const active = pane.id === activePaneId
+      const laidOut = Boolean(activePaneId) && visiblePaneIds.has(pane.id) && (!maximizedPaneId || pane.id === maximizedPaneId)
+      const bookmark = pane.bookmarkId ? bookmarks.get(pane.bookmarkId) : undefined
+      const jumpBookmark = bookmark?.jumpBookmarkId ? bookmarks.get(bookmark.jumpBookmarkId) : undefined
+      const canEnterCredentials = Boolean(bookmark && (bookmark.authType !== 'agent' || (jumpBookmark && jumpBookmark.authType !== 'agent')))
+      const authenticationFailure = canEnterCredentials && isSshAuthenticationFailure(pane.error)
+      const stoppedState = pane.bookmarkId
+        ? pane.error
+          ? { title: t('app.connectionFailed'), description: pane.error, actionLabel: authenticationFailure ? t('terminal.enterCredentialsAgain') : t('terminal.reconnectSshTerminal'), actionIcon: authenticationFailure ? 'credentials' as const : 'retry' as const, tone: 'error' as const }
+          : { title: t('terminal.sshTerminalDisconnected'), description: t('terminal.reconnectSshTerminalToContinue'), actionLabel: t('terminal.reconnectSshTerminal'), actionIcon: 'retry' as const }
+        : { title: t('terminal.localTerminalStopped'), description: t('terminal.startLocalTerminalToContinue'), actionLabel: t('terminal.startLocalTerminal'), actionIcon: 'start' as const }
+      const content = pane.kind === 'database'
+        ? <ErrorBoundary fallbackTitle={t('app.agentError')} retryLabel={t('app.retry')} resetKey={`${pane.id}:${pane.databaseRevision ?? 0}`}><DatabasePane key={`${pane.id}:${pane.databaseRevision ?? 0}`} ref={(handle) => { if (handle) databasePaneRefs.current.set(pane.key, handle); else databasePaneRefs.current.delete(pane.key) }} visible={laidOut} paneId={pane.id} initialProfile={pane.initialDatabaseProfile} initialProfileId={parseDatabasePaneTarget(pane.targetId)?.profileId} initialReadOnly={pane.initialDatabaseReadOnly ?? parseDatabasePaneTarget(pane.targetId)?.readOnly} onProfileSelected={(profile, readOnly) => onDatabaseProfileSelected(pane, profile, readOnly)} onConnectionStateChange={(status, error) => onDatabaseConnectionStateChange(pane, status, error)} onManageConnections={onManageDatabases} onConfirm={onConfirm} /></ErrorBoundary>
+        : <ErrorBoundary fallbackTitle={t('app.agentError')} retryLabel={t('app.retry')} resetKey={pane.key}><TerminalPane key={pane.key} paneId={pane.id} targetId={pane.targetId} activeAgentAdapterId={activeAgentAdapterByPane.get(pane.id)} ref={(terminalPane) => { if (terminalPane) terminalPaneRefs.current.set(pane.key, terminalPane); else terminalPaneRefs.current.delete(pane.key) }} runtimeId={pane.runtimeId} connected={pane.status === 'connected'} connecting={pane.status === 'connecting'} focused={active && laidOut} visible={laidOut} settings={settings} backgroundImage={backgroundImage} stoppedState={stoppedState} onAgentAction={() => onTerminalAgentAction(pane)} onRuntimeError={(runtimeId, message) => { onRuntimeError(pane, runtimeId, message) }} onStart={() => authenticationFailure ? onReauthenticate(pane) : onReconnect(pane)} onClose={() => onClose(pane)} onOpenSettings={onOpenSettings} /></ErrorBoundary>
+      return <div key={pane.id} style={{ display: 'contents' }}>{createPortal(content, host, pane.id)}</div>
+    })}
+  </div>
+}
+
+function MuxLayout({ node, panes, activePaneId, agentAttentionByPane, onFocus, onSplit, onRename, onClose, onResize, onToggleMaximize, onMinimize, maximizedPaneId, path = '' }: MuxLayoutProps): React.JSX.Element | null {
+  const { t } = useI18n()
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { resizeCleanupRef.current?.() }, [])
+
   if (node.type === 'pane') {
     const pane = panes.find((item) => item.id === node.paneId)
     if (!pane) return null
     const active = pane.id === activePaneId
-    const laidOut = Boolean(activePaneId) && (!maximizedPaneId || pane.id === maximizedPaneId)
     const attentionTone = agentAttentionByPane.get(pane.id)
-    const bookmark = pane.bookmarkId ? bookmarks.get(pane.bookmarkId) : undefined
-    const jumpBookmark = bookmark?.jumpBookmarkId ? bookmarks.get(bookmark.jumpBookmarkId) : undefined
-    const canEnterCredentials = Boolean(bookmark && (bookmark.authType !== 'agent' || (jumpBookmark && jumpBookmark.authType !== 'agent')))
-    const authenticationFailure = canEnterCredentials && isSshAuthenticationFailure(pane.error)
-    const stoppedState = pane.bookmarkId
-      ? pane.error
-        ? { title: t('app.connectionFailed'), description: pane.error, actionLabel: authenticationFailure ? t('terminal.enterCredentialsAgain') : t('terminal.reconnectSshTerminal'), actionIcon: authenticationFailure ? 'credentials' as const : 'retry' as const, tone: 'error' as const }
-        : { title: t('terminal.sshTerminalDisconnected'), description: t('terminal.reconnectSshTerminalToContinue'), actionLabel: t('terminal.reconnectSshTerminal'), actionIcon: 'retry' as const }
-      : { title: t('terminal.localTerminalStopped'), description: t('terminal.startLocalTerminalToContinue'), actionLabel: t('terminal.startLocalTerminal'), actionIcon: 'start' as const }
     const maximizeClass = maximizedPaneId ? pane.id === maximizedPaneId ? 'pane-maximized' : 'maximize-hidden' : ''
     return <section className={['mux-leaf', active ? 'active' : '', attentionTone ? `attention-${attentionTone}` : '', maximizeClass].filter(Boolean).join(' ')} onPointerDown={() => onFocus(pane)}>
       <header className="mux-leaf-header">
@@ -2180,7 +2356,7 @@ function MuxLayout({ node, panes, bookmarks, activePaneId, settings, backgroundI
           <button className="icon-button danger" title={t('app.closePane')} aria-label={t('app.closePane')} onClick={() => onClose(pane)}><X size={14} /></button>
         </div>
       </header>
-      <div className="terminal-region">{pane.kind === 'database' ? <DatabasePane key={`${pane.id}:${pane.databaseRevision ?? 0}`} ref={(handle) => { if (handle) databasePaneRefs.current.set(pane.key, handle); else databasePaneRefs.current.delete(pane.key) }} visible={active} paneId={pane.id} initialProfile={pane.initialDatabaseProfile} initialProfileId={parseDatabasePaneTarget(pane.targetId)?.profileId} initialReadOnly={pane.initialDatabaseReadOnly ?? parseDatabasePaneTarget(pane.targetId)?.readOnly} onProfileSelected={(profile, readOnly) => onDatabaseProfileSelected(pane, profile, readOnly)} onConnectionStateChange={(status, error) => onDatabaseConnectionStateChange(pane, status, error)} onManageConnections={onManageDatabases} onConfirm={onConfirm} /> : <TerminalPane key={pane.key} paneId={pane.id} targetId={pane.targetId} activeAgentAdapterId={activeAgentAdapterByPane.get(pane.id)} ref={(terminalPane) => { if (terminalPane) terminalPaneRefs.current.set(pane.key, terminalPane); else terminalPaneRefs.current.delete(pane.key) }} runtimeId={pane.runtimeId} connected={pane.status === 'connected'} connecting={pane.status === 'connecting'} focused={active && laidOut} visible={laidOut} settings={settings} backgroundImage={backgroundImage} stoppedState={stoppedState} onAgentAction={() => onTerminalAgentAction(pane)} onRuntimeError={(runtimeId, message) => { onRuntimeError(pane, runtimeId, message) }} onStart={() => authenticationFailure ? onReauthenticate(pane) : onReconnect(pane)} onClose={() => onClose(pane)} onOpenSettings={onOpenSettings} />}</div>
+      <div className="terminal-region" data-pane-slot={pane.id} />
     </section>
   }
   const direction = node.direction
@@ -2189,30 +2365,46 @@ function MuxLayout({ node, panes, bookmarks, activePaneId, settings, backgroundI
     event.stopPropagation()
     const container = event.currentTarget.parentElement
     if (!container) return
+    resizeCleanupRef.current?.()
     const bounds = container.getBoundingClientRect()
+    let lastRatio = node.ratio
     const ratioAt = (pointer: PointerEvent): number => {
       const raw = direction === 'horizontal' ? (pointer.clientX - bounds.left) / bounds.width : (pointer.clientY - bounds.top) / bounds.height
-      return Math.min(0.85, Math.max(0.15, raw))
+      lastRatio = Math.min(0.85, Math.max(0.15, raw))
+      return lastRatio
+    }
+    const cleanup = (): void => {
+      document.removeEventListener('pointermove', move)
+      document.removeEventListener('pointerup', up)
+      document.removeEventListener('pointercancel', cancel)
+      window.removeEventListener('blur', cancel)
+      document.body.classList.remove('mux-split-resizing')
+      if (resizeCleanupRef.current === cleanup) resizeCleanupRef.current = null
     }
     const move = (pointer: PointerEvent): void => onResize(path, ratioAt(pointer), false)
     const up = (pointer: PointerEvent): void => {
-      document.removeEventListener('pointermove', move)
-      document.removeEventListener('pointerup', up)
-      document.body.classList.remove('mux-split-resizing')
+      cleanup()
       onResize(path, ratioAt(pointer), true)
     }
+    const cancel = (): void => {
+      cleanup()
+      onResize(path, lastRatio, true)
+    }
+    resizeCleanupRef.current = cleanup
     document.body.classList.add('mux-split-resizing')
     document.addEventListener('pointermove', move)
     document.addEventListener('pointerup', up)
+    document.addEventListener('pointercancel', cancel)
+    window.addEventListener('blur', cancel)
   }
   const style = direction === 'horizontal'
     ? { gridTemplateColumns: `minmax(0, ${node.ratio}fr) 5px minmax(0, ${1 - node.ratio}fr)` }
     : { gridTemplateRows: `minmax(0, ${node.ratio}fr) 5px minmax(0, ${1 - node.ratio}fr)` }
   const maximizeClass = maximizedPaneId ? paneIdsInLayout(node).includes(maximizedPaneId) ? 'maximized-branch' : 'maximize-hidden' : ''
   return <div className={['mux-split', direction, maximizeClass].filter(Boolean).join(' ')} style={style}>
-    <MuxLayout node={node.first} panes={panes} bookmarks={bookmarks} activePaneId={activePaneId} settings={settings} backgroundImage={backgroundImage} agentAttentionByPane={agentAttentionByPane} activeAgentAdapterByPane={activeAgentAdapterByPane} terminalPaneRefs={terminalPaneRefs} databasePaneRefs={databasePaneRefs} onDatabaseProfileSelected={onDatabaseProfileSelected} onDatabaseConnectionStateChange={onDatabaseConnectionStateChange} onFocus={onFocus} onTerminalAgentAction={onTerminalAgentAction} onRuntimeError={onRuntimeError} onReconnect={onReconnect} onReauthenticate={onReauthenticate} onSplit={onSplit} onRename={onRename} onClose={onClose} onResize={onResize} onToggleMaximize={onToggleMaximize} onMinimize={onMinimize} onOpenSettings={onOpenSettings} onManageDatabases={onManageDatabases} onConfirm={onConfirm} maximizedPaneId={maximizedPaneId} path={`${path}0`} />
+    <MuxLayout node={node.first} panes={panes} activePaneId={activePaneId} agentAttentionByPane={agentAttentionByPane} onFocus={onFocus} onRename={onRename} onSplit={onSplit} onClose={onClose} onResize={onResize} onToggleMaximize={onToggleMaximize} onMinimize={onMinimize} maximizedPaneId={maximizedPaneId} path={`${path}0`} />
     <div className="mux-split-divider" role="separator" aria-orientation={direction === 'horizontal' ? 'vertical' : 'horizontal'} onPointerDown={startResize} />
-    <MuxLayout node={node.second} panes={panes} bookmarks={bookmarks} activePaneId={activePaneId} settings={settings} backgroundImage={backgroundImage} agentAttentionByPane={agentAttentionByPane} activeAgentAdapterByPane={activeAgentAdapterByPane} terminalPaneRefs={terminalPaneRefs} databasePaneRefs={databasePaneRefs} onDatabaseProfileSelected={onDatabaseProfileSelected} onDatabaseConnectionStateChange={onDatabaseConnectionStateChange} onFocus={onFocus} onTerminalAgentAction={onTerminalAgentAction} onRuntimeError={onRuntimeError} onReconnect={onReconnect} onReauthenticate={onReauthenticate} onSplit={onSplit} onRename={onRename} onClose={onClose} onResize={onResize} onToggleMaximize={onToggleMaximize} onMinimize={onMinimize} onOpenSettings={onOpenSettings} onManageDatabases={onManageDatabases} onConfirm={onConfirm} maximizedPaneId={maximizedPaneId} path={`${path}1`} />
+    <MuxLayout node={node.second} panes={panes} activePaneId={activePaneId} agentAttentionByPane={agentAttentionByPane} onFocus={onFocus} onRename={onRename} onSplit={onSplit} onClose={onClose} onResize={onResize} onToggleMaximize={onToggleMaximize} onMinimize={onMinimize} maximizedPaneId={maximizedPaneId} path={`${path}1`} />
   </div>
 }
 
@@ -2499,7 +2691,8 @@ function SettingsDialog({ initialSection, settings, backgroundImage, appIcons, u
   const reset = (): void => {
     if (section === 'ai') { setAiForm({ ...DEFAULT_AI_SETTINGS, apiKeyConfigured: aiForm.apiKeyConfigured }); setApiKey(''); setAiTested(false); return }
     if (section === 'ssh') { setRemoteAgentIntegration(false); return }
-    setForm({ ...DEFAULT_TERMINAL_SETTINGS }); setManualFontMode(false); setManualFontName('JetBrains Mono'); setPreviewImage(''); setAppIcon('luna'); selectTheme('system'); setDialogLanguage('zh-CN'); onLanguagePreview('zh-CN')
+    if (section === 'appearance') { setAppIcon('luna'); selectTheme('system'); return }
+    setForm({ ...DEFAULT_TERMINAL_SETTINGS }); setManualFontMode(false); setManualFontName('JetBrains Mono'); setPreviewImage('')
   }
   const changeRemoteAgentIntegration = async (enabled: boolean): Promise<void> => {
     if (!enabled) { setRemoteAgentIntegration(false); return }
@@ -3104,7 +3297,23 @@ function ConflictDialog({ conflict, onDecision }: { conflict: { sourcePath: stri
 
 function Modal({ title, onClose, children, wide = false, raised = false, className = '' }: { title: string; onClose(): void; children: React.ReactNode; wide?: boolean; raised?: boolean; className?: string }): React.JSX.Element {
   const { t } = useI18n()
-  return <div className={`modal-backdrop ${raised ? 'raised' : ''}`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className={`modal ${wide ? 'wide' : ''} ${className}`} role="dialog" aria-modal="true"><header><strong>{title}</strong><button className="icon-button" title={t('common.close')} aria-label={t('common.close')} onClick={onClose}><X size={18} /></button></header>{children}</section></div>
+  const titleId = useId()
+  const backdropRef = useRef<HTMLDivElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      const backdrops = document.querySelectorAll('.modal-backdrop')
+      if (backdrops[backdrops.length - 1] !== backdropRef.current) return
+      event.preventDefault()
+      event.stopPropagation()
+      onCloseRef.current()
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [])
+  return <div ref={backdropRef} className={`modal-backdrop ${raised ? 'raised' : ''}`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className={`modal ${wide ? 'wide' : ''} ${className}`} role="dialog" aria-modal="true" aria-labelledby={titleId}><header><strong id={titleId}>{title}</strong><button className="icon-button" title={t('common.close')} aria-label={t('common.close')} onClick={onClose}><X size={18} /></button></header>{children}</section></div>
 }
 
 function ConfirmationDialog({ confirmation, onDecision }: { confirmation: ConfirmationOptions; onDecision(accepted: boolean): void }): React.JSX.Element {

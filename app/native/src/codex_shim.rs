@@ -234,11 +234,15 @@ $global:LASTEXITCODE = $lunaMuxCodexExitCode\r\n",
         // PowerShell profiles (notably fnm) may rewrite PATH after the shell starts.
         // This session-local function is installed after the normal profile loads.
         let shim = root.join("codex.ps1");
-        let bootstrap = format!(
-            "function global:codex {{ & '{}' @args }}\r\n",
-            shim.to_string_lossy().replace('\'', "''"),
-        );
-        fs::write(root.join("bootstrap.ps1"), bootstrap).map_err(|error| error.to_string())?;
+        let bootstrap_path = root.join("bootstrap.ps1");
+        let mut bootstrap = fs::read_to_string(&bootstrap_path).unwrap_or_default();
+        if !bootstrap.contains("function global:codex") {
+            bootstrap.push_str(&format!(
+                "function global:codex {{ & '{}' @args }}\r\n",
+                shim.to_string_lossy().replace('\'', "''"),
+            ));
+            fs::write(bootstrap_path, bootstrap).map_err(|error| error.to_string())?;
+        }
         let cmd = "@echo off\r\npowershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File \"%~dp0codex.ps1\" %*\r\n";
         fs::write(root.join("codex.cmd"), cmd).map_err(|error| error.to_string())?;
     }

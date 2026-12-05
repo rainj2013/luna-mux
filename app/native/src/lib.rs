@@ -633,7 +633,7 @@ pub fn run() {
                 api.prevent_exit();
                 request_exit(app, code.unwrap_or(0));
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             RunEvent::Exit => {
                 app.state::<AppState>()
                     .browser_runtimes
@@ -930,7 +930,9 @@ fn begin_exit_cleanup(app: &tauri::AppHandle, code: i32) {
     let sessions = state.sessions.clone();
     let local_pty_backend = state.local_pty_backend.clone();
     let tunnels = state.tunnels.clone();
+    let transfers = state.transfers.clone();
     let luna_mcp = state.luna_mcp.clone();
+    let agent_hooks = state.agent_hooks.clone();
     let browser_runtimes = state.browser_runtimes.clone();
     let database_runtimes = state.database_runtimes.clone();
     let ids = sessions
@@ -941,16 +943,27 @@ fn begin_exit_cleanup(app: &tauri::AppHandle, code: i32) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         luna_mcp.shutdown();
-        let non_browser_cleanup = async {
-            for id in ids {
-                tunnels.stop_session(&id).await;
-            }
-            sessions.disconnect_all().await;
+        agent_hooks.shutdown();
+        transfers.cancel_all();
+        let tunnel_cleanup = futures::future::join_all(
+            ids.into_iter().map(|id| {
+                let tunnels = tunnels.clone();
+                async move { tunnels.stop_session(&id).await }
+            }),
+        );
+        let db_cleanup = tokio::task::spawn_blocking(move || {
             database_runtimes.disconnect_all();
-            local_pty_backend.close_all().await;
-        };
+        });
         let cleanup = async {
-            tokio::join!(browser_runtimes.close_all(), non_browser_cleanup);
+            let _ = tokio::join!(
+                browser_runtimes.close_all(),
+                async {
+                    tunnel_cleanup.await;
+                    sessions.disconnect_all().await;
+                },
+                local_pty_backend.close_all(),
+                db_cleanup,
+            );
         };
         let _ = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
         browser_runtimes.force_cleanup_managed_processes();

@@ -142,7 +142,7 @@ export const DatabaseResultGrid = memo(function DatabaseResultGrid({ result, onC
     onRowMenu(event, {
       rows: indices.map((selected) => rows[selected]).filter((value): value is unknown[] => Array.isArray(value)),
       columns: result?.columns ?? [],
-      cell: column >= 0 ? String(row[column] ?? 'NULL') : '',
+      cell: column >= 0 ? formatCellValue(row[column]) : '',
     })
   }
   if (!result) return <p className="database-result-empty">{emptyMessage ?? t('database.queryHint')}</p>
@@ -156,11 +156,19 @@ export const DatabaseResultGrid = memo(function DatabaseResultGrid({ result, onC
     {result.columns.map((column, index) => <th key={index}>{column}</th>)}
   </tr></thead><tbody>
     {paddingTop > 0 && <tr className="database-virtual-spacer" aria-hidden="true"><td colSpan={columnCount} style={{ height: paddingTop }} /></tr>}
-    {visibleRows.map((virtualRow) => { const row = rows[virtualRow.index]!; return <tr key={virtualRow.key} data-index={virtualRow.index} ref={virtualizer.measureElement} className={selectedRows.has(virtualRow.index) ? 'selected' : undefined} onClick={(event) => { if (suppressClick.current) { suppressClick.current = false; return } selectRow(virtualRow.index, event) }} onPointerDown={(event) => startRowDrag(event, virtualRow.index)} onContextMenu={(event) => openRowMenu(event, virtualRow.index, row)}><td className="database-row-number">{rowOffset + virtualRow.index + 1}</td>{row.map((value, j) => <td key={j}
-    className={value === null ? 'database-null' : undefined} title={String(value ?? 'NULL')}
-    onDoubleClick={() => onCopy(String(value ?? 'NULL'))}>{String(value ?? 'NULL')}</td>)}</tr> })}
+    {visibleRows.map((virtualRow) => { const row = rows[virtualRow.index]!; return <tr key={virtualRow.key} data-index={virtualRow.index} ref={virtualizer.measureElement} className={selectedRows.has(virtualRow.index) ? 'selected' : undefined} onClick={(event) => { if (suppressClick.current) { suppressClick.current = false; return } selectRow(virtualRow.index, event) }} onPointerDown={(event) => startRowDrag(event, virtualRow.index)} onContextMenu={(event) => openRowMenu(event, virtualRow.index, row)}><td className="database-row-number">{rowOffset + virtualRow.index + 1}</td>{row.map((value, j) => { const display = formatCellValue(value); return <td key={j}
+    className={value === null ? 'database-null' : undefined} title={display}
+    onDoubleClick={() => onCopy(display)}>{display}</td> })}</tr> })}
     {paddingBottom > 0 && <tr className="database-virtual-spacer" aria-hidden="true"><td colSpan={columnCount} style={{ height: paddingBottom }} /></tr>}
   </tbody></table>
     {!result.rows.length && <p className="database-result-empty">{t('database.noRows')}</p>}
   </div>
 })
+
+function formatCellValue(value: unknown): string {
+  if (value === null || value === undefined) return 'NULL'
+  if (typeof value === 'object' && 'bytes' in value && typeof (value as { bytes?: unknown }).bytes === 'number') {
+    return `<BLOB ${(value as { bytes: number }).bytes} B>`
+  }
+  return String(value)
+}

@@ -1,10 +1,12 @@
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 use crate::shell_quoting::{posix_shell_quote, powershell_quote};
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RuntimeEnvironment {
     pub hook_endpoint: Option<String>,
@@ -15,10 +17,76 @@ pub(crate) struct RuntimeEnvironment {
     pub browser_cdp_port: Option<u16>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 const ENV_FILE_NAME_SH: &str = "agent-env.sh";
+#[cfg_attr(not(windows), allow(dead_code))]
 const ENV_FILE_NAME_PS: &str = "agent-env.ps1";
 const RUNTIME_OWNER_FILE_NAME: &str = ".runtime-owner";
 pub(crate) const HOOK_AUTH_DIR_NAME: &str = "hook-auth";
+
+pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+pub(crate) fn is_loopback_http_endpoint(endpoint: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(endpoint) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]")
+    )
+}
+
+pub(crate) fn create_private_dir_all(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path).map_err(|error| error.to_string())?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path).map_err(|error| error.to_string())
+    }
+}
+
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        create_private_dir_all(parent)?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| error.to_string())?;
+    }
+    file.write_all(contents).map_err(|error| error.to_string())?;
+    file.flush().map_err(|error| error.to_string())?;
+    Ok(())
+}
 
 pub(crate) fn hook_auth_dir() -> PathBuf {
     std::env::temp_dir()
@@ -33,14 +101,17 @@ pub(crate) fn runtime_temp_dir(runtime_id: &str) -> Result<PathBuf, String> {
     Ok(std::env::temp_dir().join("luna-mux").join(runtime_id))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn sh_env_file(runtime_id: &str) -> Result<PathBuf, String> {
     Ok(runtime_temp_dir(runtime_id)?.join(ENV_FILE_NAME_SH))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn ps_env_file(runtime_id: &str) -> Result<PathBuf, String> {
     Ok(runtime_temp_dir(runtime_id)?.join(ENV_FILE_NAME_PS))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn write_environment_for_target(
     runtime_id: &str,
     target_id: &str,
@@ -48,7 +119,7 @@ pub(crate) fn write_environment_for_target(
 ) -> Result<PathBuf, String> {
     write_runtime_owner(runtime_id)?;
     let directory = runtime_temp_dir(runtime_id)?;
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    create_private_dir_all(&directory)?;
     let path = if crate::local_pty_backend::is_powershell_target(target_id) {
         ps_env_file(runtime_id)?
     } else {
@@ -59,7 +130,7 @@ pub(crate) fn write_environment_for_target(
     } else {
         posix_environment_contents(environment)
     };
-    write_file(&path, contents.as_bytes())?;
+    write_private_file(&path, contents.as_bytes())?;
     Ok(path)
 }
 
@@ -70,13 +141,14 @@ pub(crate) fn write_environment_for_target(
 /// while allowing crashed instances to be cleaned up on the next start.
 pub(crate) fn write_runtime_owner(runtime_id: &str) -> Result<(), String> {
     let directory = runtime_temp_dir(runtime_id)?;
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    write_file(
+    create_private_dir_all(&directory)?;
+    write_private_file(
         &directory.join(RUNTIME_OWNER_FILE_NAME),
         format!("{}\n", std::process::id()).as_bytes(),
     )
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn posix_environment_contents(environment: &RuntimeEnvironment) -> String {
     let mut contents = String::new();
     if let Some(value) = environment.hook_endpoint.as_deref() {
@@ -115,6 +187,7 @@ pub(crate) fn posix_environment_contents(environment: &RuntimeEnvironment) -> St
     contents
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn powershell_environment_contents(environment: &RuntimeEnvironment) -> String {
     let mut contents = String::new();
     for (name, value) in [
@@ -156,10 +229,13 @@ fn cleanup_stale_runtime_dirs_at(root: &Path, is_process_alive: impl Fn(u32) -> 
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
             continue;
         }
+        let path = entry.path();
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -258,16 +334,6 @@ pub(crate) fn process_liveness(pid: u32) -> ProcessLiveness {
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn process_liveness(_pid: u32) -> ProcessLiveness {
     ProcessLiveness::Unknown
-}
-
-fn write_file(path: &Path, contents: &[u8]) -> Result<(), String> {
-    fs::write(path, contents).map_err(|error| error.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
 }
 
 fn is_valid_runtime_id(value: &str) -> bool {

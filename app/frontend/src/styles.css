@@ -491,6 +491,7 @@ body.mux-split-resizing { cursor: col-resize; user-select: none; }
 .session-view.active.files { display: grid; grid-template-rows: minmax(0, 1fr) 164px; gap: 12px; padding: 12px 14px 14px; background: var(--canvas); }
 .session-view.terminal .sftp-region, .session-view.files .terminal-region { display: none; }
 .terminal-region { width: 100%; height: 100%; min-height: 0; padding: 9px 7px 7px 10px; overflow: hidden; background: var(--terminal-surface); }
+.pane-portal-host { width: 100%; height: 100%; min-width: 0; min-height: 0; }
 .terminal-shell { position: relative; width: 100%; height: 100%; overflow: hidden; }
 .terminal { position: relative; z-index: 1; width: 100%; height: 100%; background-color: transparent; }
 .terminal .xterm { height: 100%; }
@@ -1304,7 +1305,7 @@ body.mux-split-resizing { cursor: col-resize; user-select: none; }
 }
 .app-shell select:hover:not(:disabled) { border-color: var(--accent); }
 /* Database workspace shares application forms, menus, drag handles and theme tokens. */
-.terminal-region:has(> .database-pane) { padding: 0; background: var(--surface); }
+.terminal-region:has(> .database-pane), .terminal-region:has(> .pane-portal-host > .database-pane) { padding: 0; background: var(--surface); }
 .database-pane { position: relative; container-type: size; display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; color: var(--text); background: var(--surface); font-size: 12px; line-height: 1.5; }
 .database-library-dialog { width: min(920px, 100%); height: min(720px, calc(100vh - 40px)); display: grid; grid-template-rows: 46px minmax(0, 1fr); overflow: hidden; }
 .database-pane svg { flex: none; stroke-width: 1.7; }
@@ -1433,7 +1434,7 @@ body.mux-split-resizing { cursor: col-resize; user-select: none; }
 .database-completions button { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 28px; padding: 4px 8px; border: 0; border-radius: 4px; color: var(--text); background: transparent; text-align: left; font: 11px/1.4 'JetBrains Mono', monospace; }
 .database-completions button.active, .database-completions button:hover { background: var(--selection-bg); }
 .database-completions button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.database-completions button small { flex: none; color: var(--text-subtle); font: 10px/1.4 var(--font-ui); }
+.database-completions button small { flex: none; color: var(--text-subtle); font: 10px/1.4 inherit; }
 .database-result { min-height: 0; max-width: 100%; overflow: auto; }
 :is(.database-query-view, .database-data-view) > .database-result { flex: 1; margin: 8px 8px 0; border: 1px solid var(--border); border-radius: var(--radius-panel); }
 .database-result table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 11px; text-align: left; }

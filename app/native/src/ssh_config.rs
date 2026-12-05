@@ -47,11 +47,20 @@ fn proxy_alias(value: &str) -> String {
         return String::new();
     }
     let host = hop.rsplit_once('@').map(|(_, host)| host).unwrap_or(hop);
-    host.rsplit_once(':')
-        .filter(|(_, port)| port.parse::<u16>().is_ok())
-        .map(|(host, _)| host)
-        .unwrap_or(host)
-        .to_string()
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((bracketed, _)) = rest.split_once(']') {
+            return bracketed.to_string();
+        }
+    }
+    // Only strip :port when there is a single colon (not a bare IPv6 literal).
+    if host.matches(':').count() == 1 {
+        if let Some((h, port)) = host.rsplit_once(':')
+            && port.parse::<u16>().is_ok()
+        {
+            return h.to_string();
+        }
+    }
+    host.to_string()
 }
 
 fn matches(pattern: &str, alias: &str) -> bool {
@@ -107,13 +116,16 @@ pub fn parse(text: &str, home: &Path) -> Vec<SshConfigImportEntry> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (key, value) = line
-            .split_once(char::is_whitespace)
-            .map(|(key, value)| (key, value.trim()))
-            .unwrap_or((line, ""));
+        let (key, value) = split_ssh_config_directive(line);
         if key.eq_ignore_ascii_case("host") {
             blocks.push(HostBlock {
                 patterns: value.split_whitespace().map(str::to_string).collect(),
+                options: HashMap::new(),
+            });
+        } else if key.eq_ignore_ascii_case("match") {
+            // Isolate Match directives so their options cannot pollute prior Host blocks.
+            blocks.push(HostBlock {
+                patterns: Vec::new(),
                 options: HashMap::new(),
             });
         } else {
@@ -182,6 +194,22 @@ pub fn parse(text: &str, home: &Path) -> Vec<SshConfigImportEntry> {
             })
         })
         .collect()
+}
+
+fn split_ssh_config_directive(line: &str) -> (&str, &str) {
+    let ws = line.find(char::is_whitespace);
+    let eq = line.find('=');
+    match (ws, eq) {
+        (Some(w), Some(e)) if e < w => (line[..e].trim(), line[e + 1..].trim()),
+        (Some(w), _) => {
+            let key = line[..w].trim();
+            let rest = line[w..].trim_start();
+            let value = rest.strip_prefix('=').map(str::trim).unwrap_or(rest);
+            (key, value)
+        }
+        (None, Some(e)) => (line[..e].trim(), line[e + 1..].trim()),
+        (None, None) => (line, ""),
+    }
 }
 
 pub fn default_path() -> PathBuf {

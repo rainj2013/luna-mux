@@ -117,6 +117,9 @@ impl OutputBuffer {
                 offset += 1;
             }
             next_cursor = chunk.start_cursor + offset as u64;
+            if offset == chunk.data.len() {
+                continue;
+            }
             let remaining = max_bytes.saturating_sub(data.len());
             if remaining == 0 {
                 break;
