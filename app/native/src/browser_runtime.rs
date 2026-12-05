@@ -2659,11 +2659,12 @@ fn process_exists(process_id: u32) -> bool {
 #[cfg(target_os = "windows")]
 fn windows_runtime_process_ids(profiles_root: &Path) -> Vec<u32> {
     let normalized_root = normalize_chrome_profile_path(profiles_root);
+    let root_prefix = format!("{normalized_root}/");
     chrome_process_profiles()
         .into_iter()
         .filter_map(|(pid, profile)| {
             let normalized = normalize_chrome_profile_path(&profile);
-            normalized.starts_with(&normalized_root).then_some(pid)
+            (normalized == normalized_root || normalized.starts_with(&root_prefix)).then_some(pid)
         })
         .collect()
 }
@@ -2816,18 +2817,20 @@ fn chrome_profile_from_args(args: &[std::ffi::OsString]) -> Option<PathBuf> {
     })
 }
 
+#[cfg(target_os = "windows")]
+fn normalize_chrome_profile_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
 fn chrome_profile_paths_equal(actual: &Path, expected: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
         // Windows paths are insensitive to case and separator style. Compare
         // the whole path; prefix matching can capture another resource.
-        let normalize = |path: &Path| {
-            path.to_string_lossy()
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_lowercase()
-        };
-        normalize(actual) == normalize(expected)
+        normalize_chrome_profile_path(actual) == normalize_chrome_profile_path(expected)
     }
     #[cfg(not(target_os = "windows"))]
     {

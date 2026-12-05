@@ -3,6 +3,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(windows)]
+use crate::agent_adapters::runtime_root;
 use crate::{
     agent_adapters::{GROK_BUILD_ADAPTER_ID, ManagedAgentLaunch, runtime_shim_root},
     shell_quoting::shell_quote,
