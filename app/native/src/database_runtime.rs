@@ -992,8 +992,15 @@ impl DatabaseRuntimeManager {
     }
 }
 
+#[cfg(not(test))]
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(test)]
+const CONNECTION_TIMEOUT: Duration = Duration::from_millis(600);
+
+#[cfg(not(test))]
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const QUERY_TIMEOUT: Duration = Duration::from_millis(1_200);
 
 // mysql_async's default Drop tries to drain pending results. On a stalled query
 // that cleanup can wait forever, so cancellation explicitly closes the connection.

@@ -1218,7 +1218,11 @@ mod tests {
                 .push((caller.caller_id.clone(), request.operation.clone()));
             Ok(ControlResponse {
                 request_id: request.request_id,
-                result: json!({ "routed": true, "grants": caller.grants }),
+                result: json!({
+                    "routed": true,
+                    "grants": caller.grants,
+                    "resourceId": request.resource.as_ref().map(|resource| &resource.id),
+                }),
             })
         }
 
@@ -1805,12 +1809,29 @@ mod tests {
                     .call_tool(CallToolRequestParams::new("terminal.runtimes.list"))
                     .await
                     .expect("connection should remain usable after invalid params");
+                // Blank or whitespace-only resourceId passed by an MCP client must be
+                // normalized to None before authorization and routing.
+                for blank in ["", "   "] {
+                    let response = client
+                        .call_tool(
+                            CallToolRequestParams::new("terminal.runtimes.list").with_arguments(
+                                json!({ "resourceId": blank }).as_object().unwrap().clone(),
+                            ),
+                        )
+                        .await
+                        .expect("blank resourceId must be treated as omitted");
+                    let value = serde_json::to_value(response).unwrap();
+                    assert!(
+                        value["structuredContent"]["result"]["resourceId"].is_null(),
+                        "expected normalized None resourceId for {blank:?}, got {value}"
+                    );
+                }
                 client.cancel().await.unwrap();
             }
         })
         .await
         .expect("MCP lifecycle compatibility test timed out");
-        assert_eq!(service.seen.read().unwrap().len(), 2);
+        assert_eq!(service.seen.read().unwrap().len(), 6);
         mcp.shutdown();
         drop(mcp);
         let _ = std::fs::remove_file(path);

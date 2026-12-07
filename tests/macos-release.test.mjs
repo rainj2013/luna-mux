@@ -4,102 +4,159 @@ import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeF
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import test from 'node:test'
+import test, { describe } from 'node:test'
 
 const exec = promisify(execFile)
 const script = new URL('../scripts/release-macos.sh', import.meta.url)
 const releaseTest = process.platform === 'win32' ? test.skip : test
 
 // Stand in for macOS tools, never using real certificates, a keychain, or Apple.
-const mock = `#!/usr/bin/env node
-import fs from 'node:fs'
-import path from 'node:path'
-import { spawnSync } from 'node:child_process'
-const command = path.basename(process.argv[1])
-const args = process.argv.slice(2)
-const record = (value) => fs.appendFileSync(process.env.MOCK_EVENTS, value + '\\n')
-const sub = args[0]
-if (process.env.MOCK_FAIL_TOOL === command ||
-    (process.env.MOCK_FAIL_TOOL === 'stapler' && command === 'xcrun' && sub === 'stapler')) process.exit(14)
-if (command === 'uname') console.log('Darwin')
-if (command === 'sleep') record('sleep ' + sub)
-if (command === 'security') {
-  record('security ' + sub)
-  if (sub === 'list-keychains' && !args.includes('-s')) console.log('    "/tmp/Original Keychain.keychain-db"')
-  if (sub === 'import') {
-    const file = args[1]
-    if ((fs.statSync(file).mode & 0o077) !== 0) process.exit(8)
-    if (process.env.MOCK_IMPORT_FAIL === '1') process.exit(9)
-  }
-  if (sub === 'find-identity') console.log('1) FAKE "' + process.env.APPLE_SIGNING_IDENTITY + '"')
+// Uses POSIX /bin/sh instead of spawning Node.js per tool invocation to keep the
+// 22-scenario suite fast and deterministic.
+const shellMock = `#!/bin/sh
+cmd=$(basename "$0")
+sub=$1
+if [ "$MOCK_FAIL_TOOL" = "$cmd" ] || { [ "$MOCK_FAIL_TOOL" = "stapler" ] && [ "$cmd" = "xcrun" ] && [ "$sub" = "stapler" ]; }; then
+  exit 14
+fi
+check_private() {
+  perm=$(/bin/ls -ld "$1" 2>/dev/null | cut -c 5-10)
+  [ "$perm" = "------" ]
 }
-if (command === 'npm') {
-  record('bundle')
-  for (const name of ['APPLE_CERTIFICATE', 'APPLE_CERTIFICATE_PASSWORD', 'APPLE_API_PRIVATE_KEY']) {
-    if (process.env[name]) process.exit(10)
-  }
-  const root = 'app/native/target/x86_64-apple-darwin/release/bundle'
-  const bin = root + '/macos/Luna Mux.app/Contents/MacOS'
-  fs.mkdirSync(bin, { recursive: true })
-  fs.mkdirSync(root + '/dmg', { recursive: true })
-  fs.writeFileSync(bin + '/agent-browser', '#!/bin/bash\\necho agent-browser-test\\n', { mode: 0o755 })
-  fs.writeFileSync(root + '/dmg/Luna Mux.dmg', 'signed installer fixture')
-  // Tauri removes the intermediate .app when only the DMG was requested.
-  if (!args[args.indexOf('--bundles') + 1].split(',').includes('app')) {
-    fs.rmSync(root + '/macos', { recursive: true })
-  }
-}
-if (command === 'codesign') {
-  record('codesign ' + sub)
-  if (sub === '-dvv') {
-    console.error('Authority=' + (process.env.MOCK_SIGNER || process.env.APPLE_SIGNING_IDENTITY))
-  }
-  if (sub === '-dv' || sub === '-dvv') {
-    console.error(process.env.MOCK_HARDENED === '0' ? 'flags=0x0(none)' : 'flags=0x10000(runtime)')
-  }
-}
-if (command === 'ditto') {
-  const program = args.includes('-c') ? \
-    'import pathlib,sys,zipfile; p=pathlib.Path(sys.argv[1]); z=zipfile.ZipFile(sys.argv[2],"w"); [z.write(f,str(pathlib.Path(p.name)/f.relative_to(p))) for f in p.rglob("*")]; z.close()' : \
-    'import pathlib,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); p=pathlib.Path(sys.argv[2]); z.extractall(p); [(p/i.filename).chmod((i.external_attr>>16)&0o777) for i in z.infolist()]'
-  const result = spawnSync('python3', ['-c', program, args.at(-2), args.at(-1)], { stdio: 'inherit' })
-  process.exit(result.status ?? 1)
-}
-if (command === 'xcrun') {
-  record('xcrun ' + args.slice(0, 2).join(' '))
-  if (sub === 'stapler' && args[1] === 'validate') {
-    if (process.env.MOCK_STAPLER_INVALID === '1') {
-      console.error('The ticket is invalid. The validate action failed! Error 68.')
-      process.exit(68)
-    }
-    const counter = process.env.MOCK_EVENTS + '.stapler-attempts'
-    const count = Number(fs.existsSync(counter) ? fs.readFileSync(counter, 'utf8') : 0) + 1
-    fs.writeFileSync(counter, String(count))
-    if (count <= Number(process.env.MOCK_STAPLER_NETWORK_FAILURES || 0)) {
-      console.error('Error Domain=NSURLErrorDomain Code=-1005 "The network connection was lost."')
-      process.exit(68)
-    }
-  }
-  if (sub === 'stapler' && args[1] === 'staple' && args[2].endsWith('.dmg')) {
-    fs.appendFileSync(args[2], '.ticket')
-  }
-  if (sub === 'notarytool') {
-    if (args.includes('--issuer')) process.exit(11)
-    const key = args[args.indexOf('--key') + 1]
-    if ((fs.statSync(key).mode & 0o077) !== 0) process.exit(12)
-    if (process.env.MOCK_NOTARY_BLOCK === '1' && args[1] === 'wait') {
-      record('notarization-wait')
-      // Model GitHub cancelling the shell and its active notarytool child.
-      setTimeout(() => {
-        process.kill(process.ppid, 'SIGTERM')
-        process.exit(143)
-      }, 100)
-    }
-    console.log(JSON.stringify({status: process.env.MOCK_NOTARY_STATUS || 'Accepted', id: '00000000-0000-4000-8000-000000000001'}))
-    if (process.env.MOCK_NOTARY_TIMEOUT === '1' && args[1] === 'wait') process.exit(13)
-  }
-}
-if (['spctl', 'hdiutil'].includes(command)) record(command)
+case "$cmd" in
+  uname)
+    printf 'Darwin\\n'
+    ;;
+  sleep)
+    printf 'sleep %s\\n' "$sub" >> "$MOCK_EVENTS"
+    ;;
+  spctl|hdiutil)
+    printf '%s\\n' "$cmd" >> "$MOCK_EVENTS"
+    ;;
+  codesign)
+    printf 'codesign %s\\n' "$sub" >> "$MOCK_EVENTS"
+    if [ "$sub" = "-dvv" ]; then
+      printf 'Authority=%s\\n' "\${MOCK_SIGNER:-$APPLE_SIGNING_IDENTITY}" >&2
+    fi
+    if [ "$sub" = "-dv" ] || [ "$sub" = "-dvv" ]; then
+      if [ "$MOCK_HARDENED" = "0" ]; then
+        printf 'flags=0x0(none)\\n' >&2
+      else
+        printf 'flags=0x10000(runtime)\\n' >&2
+      fi
+    fi
+    ;;
+  security)
+    printf 'security %s\\n' "$sub" >> "$MOCK_EVENTS"
+    if [ "$sub" = "list-keychains" ]; then
+      has_s=0
+      for arg in "$@"; do
+        [ "$arg" = "-s" ] && has_s=1
+      done
+      if [ "$has_s" -eq 0 ]; then
+        printf '    "/tmp/Original Keychain.keychain-db"\\n'
+      fi
+    elif [ "$sub" = "import" ]; then
+      if ! check_private "$2"; then
+        exit 8
+      fi
+      if [ "$MOCK_IMPORT_FAIL" = "1" ]; then
+        exit 9
+      fi
+    elif [ "$sub" = "find-identity" ]; then
+      printf '1) FAKE "%s"\\n' "$APPLE_SIGNING_IDENTITY"
+    fi
+    ;;
+  npm)
+    printf 'bundle\\n' >> "$MOCK_EVENTS"
+    if [ -n "$APPLE_CERTIFICATE$APPLE_CERTIFICATE_PASSWORD$APPLE_API_PRIVATE_KEY" ]; then
+      exit 10
+    fi
+    root='app/native/target/x86_64-apple-darwin/release/bundle'
+    bin="$root/macos/Luna Mux.app/Contents/MacOS"
+    /bin/mkdir -p "$bin" "$root/dmg"
+    printf '#!/bin/bash\\necho agent-browser-test\\n' > "$bin/agent-browser"
+    /bin/chmod 0755 "$bin/agent-browser"
+    printf 'signed installer fixture' > "$root/dmg/Luna Mux.dmg"
+    bundles=''
+    expect_bundles=0
+    for arg in "$@"; do
+      if [ "$expect_bundles" -eq 1 ]; then
+        bundles=$arg
+        expect_bundles=0
+      elif [ "$arg" = "--bundles" ]; then
+        expect_bundles=1
+      fi
+    done
+    case ",$bundles," in
+      *,app,*) ;;
+      *) /bin/rm -rf "$root/macos" ;;
+    esac
+    ;;
+  ditto)
+    create=0
+    prev=''
+    last=''
+    for arg in "$@"; do
+      [ "$arg" = "-c" ] && create=1
+      prev=$last
+      last=$arg
+    done
+    if [ "$create" -eq 1 ]; then
+      exec python3 -c 'import pathlib,sys,zipfile; p=pathlib.Path(sys.argv[1]); z=zipfile.ZipFile(sys.argv[2],"w"); [z.write(f,str(pathlib.Path(p.name)/f.relative_to(p))) for f in p.rglob("*")]; z.close()' "$prev" "$last"
+    else
+      exec python3 -c 'import pathlib,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); p=pathlib.Path(sys.argv[2]); z.extractall(p); [(p/i.filename).chmod((i.external_attr>>16)&0o777) for i in z.infolist()]' "$prev" "$last"
+    fi
+    ;;
+  xcrun)
+    printf 'xcrun %s %s\\n' "$1" "$2" >> "$MOCK_EVENTS"
+    if [ "$1" = "stapler" ] && [ "$2" = "validate" ]; then
+      if [ "$MOCK_STAPLER_INVALID" = "1" ]; then
+        printf 'The ticket is invalid. The validate action failed! Error 68.\\n' >&2
+        exit 68
+      fi
+      counter="$MOCK_EVENTS.stapler-attempts"
+      count=0
+      [ -f "$counter" ] && count=$(/bin/cat "$counter")
+      count=$((count + 1))
+      printf '%s' "$count" > "$counter"
+      limit=\${MOCK_STAPLER_NETWORK_FAILURES:-0}
+      if [ "$count" -le "$limit" ]; then
+        printf 'Error Domain=NSURLErrorDomain Code=-1005 "The network connection was lost."\\n' >&2
+        exit 68
+      fi
+    elif [ "$1" = "stapler" ] && [ "$2" = "staple" ]; then
+      case "$3" in
+        *.dmg) printf '.ticket' >> "$3" ;;
+      esac
+    elif [ "$1" = "notarytool" ]; then
+      key=''
+      expect_key=0
+      for arg in "$@"; do
+        [ "$arg" = "--issuer" ] && exit 11
+        if [ "$expect_key" -eq 1 ]; then
+          key=$arg
+          expect_key=0
+        elif [ "$arg" = "--key" ]; then
+          expect_key=1
+        fi
+      done
+      if ! check_private "$key"; then
+        exit 12
+      fi
+      if [ "$MOCK_NOTARY_BLOCK" = "1" ] && [ "$2" = "wait" ]; then
+        printf 'notarization-wait\\n' >> "$MOCK_EVENTS"
+        /bin/sleep 0.1
+        kill -TERM "$PPID" 2>/dev/null || true
+        exit 143
+      fi
+      printf '{"status":"%s","id":"00000000-0000-4000-8000-000000000001"}\\n' "\${MOCK_NOTARY_STATUS:-Accepted}"
+      if [ "$MOCK_NOTARY_TIMEOUT" = "1" ] && [ "$2" = "wait" ]; then
+        exit 13
+      fi
+    fi
+    ;;
+esac
 `
 
 async function scenario(t, overrides = {}) {
@@ -109,12 +166,11 @@ async function scenario(t, overrides = {}) {
   const runner = path.join(directory, 'runner')
   await mkdir(bin)
   await mkdir(runner)
-  await writeFile(path.join(directory, 'package.json'), '{"type":"module"}')
-  const mockPath = path.join(bin, 'mock.mjs')
-  await writeFile(mockPath, mock)
-  await chmod(mockPath, 0o755)
+  const shellMockPath = path.join(bin, 'mock.sh')
+  await writeFile(shellMockPath, shellMock)
+  await chmod(shellMockPath, 0o755)
   for (const name of ['uname', 'security', 'npm', 'codesign', 'xcrun', 'spctl', 'hdiutil', 'ditto', 'sleep']) {
-    await symlink(mockPath, path.join(bin, name))
+    await symlink(shellMockPath, path.join(bin, name))
   }
   const localScript = path.join(directory, 'release-macos.sh')
   await copyFile(script, localScript)
@@ -157,6 +213,7 @@ async function scenario(t, overrides = {}) {
   return { directory, error, log, env, eventsPath: events, events: await readFile(events, 'utf8').catch(() => '') }
 }
 
+describe('macOS release workflow', { concurrency: 4 }, () => {
 releaseTest('accepted notarization verifies and collects only the DMG, then removes credentials', async (t) => {
   const result = await scenario(t)
   assert.ifError(result.error)
@@ -287,3 +344,4 @@ for (const [name, overrides] of [
     if (name !== 'missing credentials') assert.match(result.events, /security delete-keychain/)
   })
 }
+})

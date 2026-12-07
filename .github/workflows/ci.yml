@@ -70,3 +70,6 @@ jobs:
 
       - name: Run native unit tests
         run: npm test
+
+      - name: Run headless browser MCP smoke tests
+        run: npm run browser:smoke

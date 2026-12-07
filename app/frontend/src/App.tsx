@@ -8,6 +8,7 @@ import { DatabasePane, type DatabasePaneHandle } from './components/DatabasePane
 import { ErrorBoundary } from './components/ErrorBoundary'
 import type { DatabaseProfile } from './types'
 import { layoutFromPanes, paneIdsInLayout, layoutForPreset, layoutForVisiblePreset, resizeVisibleSplit, type LayoutPreset } from './mux-layout'
+import { resolvePointerPane } from './pane-focus'
 import { databasePaneTarget, parseDatabasePaneTarget } from './database-pane-target'
 import { agentAdapterId } from './terminal-input'
 import { SftpPane } from './components/SftpPane'
@@ -2268,10 +2269,8 @@ function SessionWorkspace({ hidden, className, style, layout, allPanes, visibleP
   // React events no longer bubble through the MuxLayout section. Resolve the pane from the slot
   // in the DOM instead, otherwise clicking inside an already active pane leaves it unread.
   const focusPaneFromPointer = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (event.button !== 0 || !(event.target instanceof Element)) return
-    const paneId = event.target.closest<HTMLElement>('[data-pane-slot]')?.dataset.paneSlot
-    if (!paneId) return
-    const pane = allPanes.find((item) => item.id === paneId)
+    const target = event.target instanceof Element ? event.target : null
+    const pane = resolvePointerPane(event.button, target, allPanes)
     if (pane) onFocus(pane)
   }
 

@@ -28,7 +28,7 @@
     "terminal-renderer:test": "node --experimental-strip-types --test tests/terminal-renderer.test.mts",
     "terminal-snapshot:test": "node --experimental-strip-types --test tests/terminal-snapshot.test.mts",
     "database:test": "node --experimental-strip-types --test tests/database-field-edit.test.mts tests/database-insert-sql.test.mts tests/database-pane-target.test.mts tests/database-sql-completion.test.mts tests/database-write-kind.test.mts",
-    "frontend-utils:test": "node --experimental-strip-types --test tests/file-dialog-path.test.mts tests/mux-layout.test.mts",
+    "frontend-utils:test": "node --experimental-strip-types --test tests/file-dialog-path.test.mts tests/mux-layout.test.mts tests/pane-focus.test.mts",
     "dsh-tui:test": "node --test tests/dsh-tui-bridge.test.mjs tests/dsh-tui-terminal-compat.test.mjs",
     "macos-release:test": "node --test tests/macos-release.test.mjs tests/macos-notarization-source.test.mjs",
     "agent-browser:sync": "node scripts/sync-agent-browser-sidecar.mjs",
@@ -38,7 +38,8 @@
     "i18n:check": "node scripts/check-i18n.mjs",
     "typecheck": "tsc --noEmit",
     "check": "npm run product:check && npm run runtime:check && npm run icons:check && npm run i18n:check && npm run terminal-input:test && npm run terminal-renderer:test && npm run terminal-snapshot:test && npm run database:test && npm run frontend-utils:test && npm run dsh-tui:test && npm run macos-release:test && npm run runtime:test && npm run native-core:test && npm run typecheck && cargo check --manifest-path app/native/Cargo.toml",
-    "test": "cargo test --manifest-path app/native/Cargo.toml"
+    "test": "cargo test --manifest-path app/native/Cargo.toml",
+    "browser:smoke": "cargo test --manifest-path app/native/Cargo.toml -- --ignored the_shared_tool_profile_exposes_every_enabled_group real_agent_browser_mcp_recovers_a_stale_pin_and_reuses_managed_chrome"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.0",
