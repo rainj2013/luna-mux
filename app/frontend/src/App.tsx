@@ -2264,6 +2264,17 @@ function SessionWorkspace({ hidden, className, style, layout, allPanes, visibleP
   const paneHostsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const visiblePaneIds = useMemo(() => new Set(visiblePanes.map((pane) => pane.id)), [visiblePanes])
 
+  // Pane content is mounted into detached hosts and reparented into the layout slots, so its
+  // React events no longer bubble through the MuxLayout section. Resolve the pane from the slot
+  // in the DOM instead, otherwise clicking inside an already active pane leaves it unread.
+  const focusPaneFromPointer = (event: React.PointerEvent<HTMLDivElement>): void => {
+    if (event.button !== 0 || !(event.target instanceof Element)) return
+    const paneId = event.target.closest<HTMLElement>('[data-pane-slot]')?.dataset.paneSlot
+    if (!paneId) return
+    const pane = allPanes.find((item) => item.id === paneId)
+    if (pane) onFocus(pane)
+  }
+
   const getPaneHost = (paneId: string): HTMLDivElement => {
     let host = paneHostsRef.current.get(paneId)
     if (!host) {
@@ -2307,7 +2318,7 @@ function SessionWorkspace({ hidden, className, style, layout, allPanes, visibleP
     paneHostsRef.current.clear()
   }, [])
 
-  return <div hidden={hidden} ref={workspaceRef} className={className} style={style}>
+  return <div hidden={hidden} ref={workspaceRef} className={className} style={style} onPointerDownCapture={focusPaneFromPointer}>
     {layout && <MuxLayout node={layout} panes={visiblePanes} activePaneId={activePaneId} agentAttentionByPane={agentAttentionByPane} onFocus={onFocus} onRename={onRename} onSplit={onSplit} onClose={onClose} onResize={onResize} onToggleMaximize={onToggleMaximize} onMinimize={onMinimize} maximizedPaneId={maximizedPaneId} />}
     <div hidden aria-hidden="true" ref={fallbackHostRef} />
     {allPanes.map((pane) => {
