@@ -568,7 +568,7 @@ impl ServerHandler for LunaMcpHandler {
             contract_version: CONTROL_CONTRACT_VERSION,
             request_id: format!("mcp_{}", Uuid::new_v4().simple()),
             operation: descriptor.name,
-            resource: input.resource_id.map(|id| ControlResourceRef {
+            resource: normalize_resource_id(input.resource_id).map(|id| ControlResourceRef {
                 kind: descriptor.resource_kind,
                 id,
             }),
@@ -610,6 +610,12 @@ struct McpControlInput {
     idempotency_key: Option<String>,
     #[serde(default)]
     approval_id: Option<String>,
+}
+
+fn normalize_resource_id(resource_id: Option<String>) -> Option<String> {
+    resource_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
 }
 
 fn empty_arguments() -> Value {
@@ -1251,6 +1257,17 @@ mod tests {
         ));
         assert!(!caller.can_access_any(&ControlResourceKind::Application, &ControlAccess::Read));
         assert!(caller.can_access_any(&ControlResourceKind::Settings, &ControlAccess::Write));
+    }
+
+    #[test]
+    fn blank_resource_id_is_treated_as_missing() {
+        assert_eq!(normalize_resource_id(None), None);
+        assert_eq!(normalize_resource_id(Some(String::new())), None);
+        assert_eq!(normalize_resource_id(Some("   ".into())), None);
+        assert_eq!(
+            normalize_resource_id(Some(" pane-1 ".into())),
+            Some("pane-1".into())
+        );
     }
 
     #[test]

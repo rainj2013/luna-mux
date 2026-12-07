@@ -1438,6 +1438,7 @@ impl LunaControlService for InProcessControlService {
         caller: &ControlCaller,
         request: ControlRequest,
     ) -> ControlResult<ControlResponse> {
+        let request = normalize_control_resource(request);
         let audit_operation = request.operation.clone();
         let audit_request_id = request.request_id.clone();
         let audit_resource = request.resource.clone();
@@ -1454,6 +1455,9 @@ impl LunaControlService for InProcessControlService {
                 .resource
                 .as_ref()
                 .map(|resource| resource.id.as_str());
+            if requested_id.is_none() && operation_requires_resource_id(&request.operation) {
+                return Err(invalid_arguments("该操作必须指定非空资源 ID"));
+            }
             if let Some(resource) = &request.resource {
                 if resource.kind != descriptor.resource_kind {
                     return Err(ControlError {
@@ -2832,6 +2836,39 @@ fn required_resource_id(request: &ControlRequest) -> ControlResult<&str> {
         .ok_or_else(|| invalid_arguments("该操作必须指定非空资源 ID"))
 }
 
+fn normalize_control_resource(mut request: ControlRequest) -> ControlRequest {
+    if let Some(resource) = request.resource.as_mut() {
+        resource.id = resource.id.trim().to_string();
+    }
+    if request
+        .resource
+        .as_ref()
+        .is_some_and(|resource| resource.id.is_empty())
+    {
+        request.resource = None;
+    }
+    request
+}
+
+fn operation_requires_resource_id(operation: &str) -> bool {
+    !matches!(
+        operation,
+        "settings.appearance.get"
+            | "settings.theme.set"
+            | "settings.terminal.set"
+            | "diagnostics.run"
+            | "connections.list"
+            | "databases.list"
+            | "agents.list"
+            | "mux.sessions.list"
+            | "mux.panes.list"
+            | "mux.pane.create"
+            | "terminal.targets.list"
+            | "terminal.runtimes.list"
+            | "browser.runtimes.list"
+    )
+}
+
 fn normalize_mux_layout(layout: Option<MuxSplitNode>, pane_ids: &[String]) -> Option<MuxSplitNode> {
     fn prune(
         node: MuxSplitNode,
@@ -4105,6 +4142,83 @@ mod tests {
         assert_eq!(panes.result.as_array().unwrap().len(), 1);
         assert_eq!(panes.result[0]["id"], pane.id);
         assert_ne!(sessions.result[0]["id"], second.id);
+        drop(service);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn blank_resource_id_is_normalized_to_missing() {
+        let (service, path) = service();
+        let session = service
+            .database
+            .save_mux_session(MuxSessionInput {
+                id: None,
+                name: "Session".into(),
+                root_path: String::new(),
+                layout: None,
+            })
+            .unwrap();
+        let pane = service
+            .database
+            .save_mux_pane(MuxPaneInput {
+                id: None,
+                mux_session_id: session.id.clone(),
+                kind: MuxPaneKind::Terminal,
+                title: "Shell".into(),
+                target_id: "local:powershell".into(),
+                bookmark_id: String::new(),
+                cwd: String::new(),
+                command: String::new(),
+                launch_profile_id: String::new(),
+            })
+            .unwrap();
+        let agent = caller(
+            ControlResourceKind::Pane,
+            Some(&pane.id),
+            ControlAccess::Read,
+        );
+        let list_request = |request_id: &str, id: Option<&str>| ControlRequest {
+            contract_version: CONTROL_CONTRACT_VERSION,
+            request_id: request_id.into(),
+            operation: "mux.panes.list".into(),
+            resource: id.map(|id| crate::control_contract::ControlResourceRef {
+                kind: ControlResourceKind::Pane,
+                id: id.into(),
+            }),
+            arguments: json!({ "muxSessionId": session.id }),
+            idempotency_key: None,
+            approval_id: None,
+        };
+        let missing = service
+            .invoke(&agent, list_request("missing", None))
+            .await
+            .unwrap();
+        let blank = service
+            .invoke(&agent, list_request("blank", Some("   ")))
+            .await
+            .unwrap();
+        assert_eq!(missing.result, blank.result);
+        assert_eq!(blank.result.as_array().unwrap().len(), 1);
+
+        let invalid = service
+            .invoke(
+                &agent,
+                ControlRequest {
+                    contract_version: CONTROL_CONTRACT_VERSION,
+                    request_id: "blank-required-id".into(),
+                    operation: "mux.pane.update".into(),
+                    resource: Some(crate::control_contract::ControlResourceRef {
+                        kind: ControlResourceKind::Pane,
+                        id: "".into(),
+                    }),
+                    arguments: json!({}),
+                    idempotency_key: None,
+                    approval_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.code, ControlErrorCode::InvalidArguments);
         drop(service);
         let _ = std::fs::remove_file(path);
     }
