@@ -4610,6 +4610,31 @@ mod tests {
             .unwrap()
             .error_for_status()
             .unwrap();
+        // `/json/close` returns "Target is closing" asynchronously before Chrome
+        // destroys the target; wait until it disappears from `/json/list` so the
+        // warmup probe does not race a half-closed CDP target on busy CI runners.
+        let close_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let current_pages = client
+                .get(format!("http://127.0.0.1:{port}/json/list"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Vec<Value>>()
+                .await
+                .unwrap();
+            let still_present = current_pages.iter().any(|page| {
+                page["type"] == "page" && page["id"].as_str() == Some(pinned_target.as_str())
+            });
+            if !still_present {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < close_deadline,
+                "closed target {pinned_target} never disappeared from /json/list: {current_pages:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
         let stale_pin_recovery = warm_agent_browser_session(&session_id, port).await;
         let rebound_pages = client
             .get(format!("http://127.0.0.1:{port}/json/list"))
