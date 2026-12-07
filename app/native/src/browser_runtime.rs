@@ -33,14 +33,141 @@ const AGENT_BROWSER_CONFIG_STALE_AGE: Duration = Duration::from_secs(7 * 24 * 60
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(not(windows))]
-fn agent_browser_socket_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+const AGENT_BROWSER_UNIX_SESSION: &str = "lm";
+#[cfg(not(windows))]
+const UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
+#[cfg(not(windows))]
+const UNIX_SCOPE_SAMPLE: &str = "lm-0123456789abcdef";
+
+#[cfg(not(windows))]
+fn unix_socket_path_bytes(socket_dir: &Path, namespace: &str, session: &str) -> usize {
+    use std::os::unix::ffi::OsStrExt;
+
+    socket_dir
+        .join("namespaces")
+        .join(namespace)
+        .join("run")
+        .join(format!("{session}.sock"))
+        .as_os_str()
+        .as_bytes()
+        .len()
+}
+
+#[cfg(not(windows))]
+fn is_shared_unix_temp_dir(path: &Path) -> bool {
+    matches!(
+        path.to_str().map(|value| value.trim_end_matches('/')),
+        Some("/tmp" | "/var/tmp" | "/private/tmp" | "/private/var/tmp")
+    )
+}
+
+#[cfg(not(windows))]
+fn ensure_private_socket_dir(dir: &Path, expected_uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let verify = |metadata: &std::fs::Metadata| -> Result<(), String> {
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "Browser socket 目录 {} 不能是软链接",
+                dir.display()
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(format!(
+                "Browser socket 路径 {} 不是目录",
+                dir.display()
+            ));
+        }
+        if metadata.uid() != expected_uid {
+            return Err(format!(
+                "Browser socket 目录 {} 属主与当前用户不匹配",
+                dir.display()
+            ));
+        }
+        if (metadata.mode() & 0o777) != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("无法设置 Browser socket 目录权限：{error}"))?;
+        }
+        Ok(())
+    };
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => verify(&metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            if let Err(create_error) = builder.create(dir)
+                && create_error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!(
+                    "无法创建 Browser socket 目录 {}：{create_error}",
+                    dir.display()
+                ));
+            }
+            let metadata = std::fs::symlink_metadata(dir).map_err(|meta_error| {
+                format!(
+                    "无法校验 Browser socket 目录 {}：{meta_error}",
+                    dir.display()
+                )
+            })?;
+            verify(&metadata)
+        }
+        Err(error) => Err(format!(
+            "无法读取 Browser socket 目录 {}：{error}",
+            dir.display()
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_agent_browser_socket_dir_with(
+    xdg_runtime_dir: Option<&Path>,
+    temp_dir: &Path,
+    fallback_root: &Path,
+    uid: u32,
+) -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    if let Some(xdg) = xdg_runtime_dir.filter(|path| path.is_absolute()) {
+        candidates.push(xdg.join("lm-ab"));
+    }
+    if temp_dir.is_absolute() && !is_shared_unix_temp_dir(temp_dir) {
+        candidates.push(temp_dir.join("lm-ab"));
+    }
+    candidates.push(fallback_root.join(format!("lm-{uid}")));
+
+    let mut last_error = None;
+    for candidate in candidates {
+        let socket_bytes =
+            unix_socket_path_bytes(&candidate, UNIX_SCOPE_SAMPLE, AGENT_BROWSER_UNIX_SESSION);
+        if socket_bytes > UNIX_SOCKET_PATH_MAX_BYTES {
+            last_error = Some(format!(
+                "Browser socket 目录 {} 拼出的路径长达 {socket_bytes} 字节（上限 {UNIX_SOCKET_PATH_MAX_BYTES}）",
+                candidate.display()
+            ));
+            continue;
+        }
+        match ensure_private_socket_dir(&candidate, uid) {
+            Ok(()) => return Ok(candidate),
+            Err(error) => last_error = Some(error),
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| "无法准备安全的 Browser socket 目录".into()))
+}
+
+#[cfg(not(windows))]
+fn agent_browser_socket_dir() -> Result<PathBuf, String> {
+    let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("lm-ab");
-    let _ = crate::runtime_env::create_private_dir_all(&dir);
-    dir
+        .map(PathBuf::from);
+    let temp_dir = std::env::temp_dir();
+    let uid = unsafe { libc::geteuid() };
+    resolve_agent_browser_socket_dir_with(
+        xdg_runtime_dir.as_deref(),
+        &temp_dir,
+        Path::new("/tmp"),
+        uid,
+    )
 }
 
 /// Keep remote Browser MCP failures inspectable even when Luna Mux is started
@@ -1275,14 +1402,17 @@ pub fn try_run_mcp_browser(args: &[String]) -> Option<i32> {
     };
     ensure_agent_browser_skills_dir();
     let mut command = Command::new(&agent_browser);
-    configure_agent_browser_command(&mut command);
+    if let Err(error) = configure_agent_browser_command(&mut command) {
+        let _ = std::fs::remove_file(&config_path);
+        eprintln!("Luna Mux 无法准备 Browser MCP 环境：{error}");
+        return Some(1);
+    }
+    configure_agent_browser_session_env(&mut command, &scope);
     command
         .args(["--input-mode", AGENT_BROWSER_INPUT_MODE])
         .arg("mcp")
         .args(["--tools", &tools_arg])
         .env("AGENT_BROWSER_CONFIG", &config_path)
-        .env("AGENT_BROWSER_SESSION", &scope)
-        .env("AGENT_BROWSER_NAMESPACE", &scope)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -1490,14 +1620,16 @@ where
     ));
     ensure_agent_browser_skills_dir();
     let mut command = Command::new(binary);
-    configure_agent_browser_command(&mut command);
+    if let Err(error) = configure_agent_browser_command(&mut command) {
+        let _ = std::fs::remove_file(&config_path);
+        return Err(error);
+    }
+    configure_agent_browser_session_env(&mut command, &scope);
     command
         .args(["--input-mode", AGENT_BROWSER_INPUT_MODE])
         .arg("mcp")
         .args(["--tools", &tools_arg])
         .env("AGENT_BROWSER_CONFIG", &config_path)
-        .env("AGENT_BROWSER_SESSION", &scope)
-        .env("AGENT_BROWSER_NAMESPACE", &scope)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // Keep stderr observable.  A remote MCP client only reports that the
@@ -1813,7 +1945,7 @@ fn resolve_agent_browser_binary() -> Result<PathBuf, String> {
     #[cfg(windows)]
     let discovered = {
         let mut discovery_command = Command::new("where.exe");
-        configure_agent_browser_command(&mut discovery_command);
+        let _ = configure_agent_browser_command(&mut discovery_command);
         discovery_command
             .arg("agent-browser.exe")
             .output()
@@ -1882,19 +2014,40 @@ fn ensure_agent_browser_skills_dir() {
 }
 
 #[cfg(not(windows))]
-fn configure_agent_browser_command(command: &mut Command) {
+fn configure_agent_browser_command(command: &mut Command) -> Result<(), String> {
+    let socket_dir = agent_browser_socket_dir()?;
     command
-        .env("AGENT_BROWSER_SOCKET_DIR", agent_browser_socket_dir())
+        .env("AGENT_BROWSER_SOCKET_DIR", socket_dir)
         .env("AGENT_BROWSER_SKILLS_DIR", agent_browser_skills_root());
+    Ok(())
 }
 
 #[cfg(windows)]
-fn configure_agent_browser_command(command: &mut Command) {
+fn configure_agent_browser_command(command: &mut Command) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
 
     command
         .creation_flags(CREATE_NO_WINDOW)
         .env("AGENT_BROWSER_SKILLS_DIR", agent_browser_skills_root());
+    Ok(())
+}
+
+fn agent_browser_session_name(scope: &str) -> &str {
+    #[cfg(windows)]
+    {
+        scope
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = scope;
+        AGENT_BROWSER_UNIX_SESSION
+    }
+}
+
+fn configure_agent_browser_session_env(command: &mut Command, scope: &str) {
+    command
+        .env("AGENT_BROWSER_SESSION", agent_browser_session_name(scope))
+        .env("AGENT_BROWSER_NAMESPACE", scope);
 }
 
 fn agent_browser_scope(mux_session_id: &str) -> String {
@@ -2029,6 +2182,9 @@ pub(crate) async fn warm_agent_browser_session(
     let result = tokio::task::spawn_blocking(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         let run_probe = |arguments: &[&str], stage: &str| -> Result<(i32, String), String> {
+            let mut command = Command::new(&binary);
+            configure_agent_browser_command(&mut command)?;
+            configure_agent_browser_session_env(&mut command, &scope);
             let stdout_path = std::env::temp_dir()
                 .join(format!("luna-mux-ab-stdout-{}.log", Uuid::new_v4()));
             let stderr_path = std::env::temp_dir()
@@ -2037,16 +2193,12 @@ pub(crate) async fn warm_agent_browser_session(
                 .map_err(|error| format!("agent-browser {stage} log create failed: {error}"))?;
             let stderr = std::fs::File::create(&stderr_path)
                 .map_err(|error| format!("agent-browser {stage} log create failed: {error}"))?;
-            let mut command = Command::new(&binary);
             command
                 .args(arguments)
                 .env("AGENT_BROWSER_CONFIG", &config_path)
-                .env("AGENT_BROWSER_SESSION", &scope)
-                .env("AGENT_BROWSER_NAMESPACE", &scope)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(stdout))
                 .stderr(Stdio::from(stderr));
-            configure_agent_browser_command(&mut command);
             let mut child = command
                 .spawn()
                 .map_err(|error| format!("无法启动 agent-browser {stage}：{error}"))?;
@@ -2152,10 +2304,11 @@ async fn close_agent_browser_session(mux_session_id: &str) {
         Duration::from_secs(5),
         tokio::task::spawn_blocking(move || {
             let mut command = Command::new(binary);
-            configure_agent_browser_command(&mut command);
+            if configure_agent_browser_command(&mut command).is_err() {
+                return;
+            }
+            configure_agent_browser_session_env(&mut command, &scope);
             command
-                .env("AGENT_BROWSER_SESSION", &scope)
-                .env("AGENT_BROWSER_NAMESPACE", &scope)
                 .arg("close")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -3678,7 +3831,7 @@ mod tests {
     #[test]
     fn agent_browser_commands_preserve_piped_output_without_a_console_window() {
         let mut command = Command::new("cmd.exe");
-        configure_agent_browser_command(&mut command);
+        configure_agent_browser_command(&mut command).unwrap();
         let output = command
             .args(["/d", "/s", "/c", "echo luna-mux"])
             .output()
@@ -3695,7 +3848,7 @@ mod tests {
         // directory and answers every call with install advice a packaged app
         // cannot follow.
         let mut command = std::process::Command::new("agent-browser");
-        super::configure_agent_browser_command(&mut command);
+        super::configure_agent_browser_command(&mut command).unwrap();
         let skills = command
             .get_envs()
             .find(|(name, _)| *name == "AGENT_BROWSER_SKILLS_DIR")
@@ -4259,7 +4412,7 @@ mod tests {
             .collect::<Vec<_>>();
         let tools_arg = super::agent_browser_tools_arg(&all_profiles);
         let mut command = std::process::Command::new(binary);
-        super::configure_agent_browser_command(&mut command);
+        super::configure_agent_browser_command(&mut command).unwrap();
         let mut mcp = command
             // No browser is needed: the tool surface is static and the server
             // answers discovery before anything is attached.
@@ -4475,12 +4628,11 @@ mod tests {
         let config_path = create_agent_browser_mcp_config(&scope, port).unwrap();
         let binary = resolve_agent_browser_binary().unwrap();
         let mut mcp_command = std::process::Command::new(binary);
-        super::configure_agent_browser_command(&mut mcp_command);
+        super::configure_agent_browser_command(&mut mcp_command).unwrap();
+        super::configure_agent_browser_session_env(&mut mcp_command, &scope);
         let mut mcp = mcp_command
             .args(["mcp", "--tools", "core"])
             .env("AGENT_BROWSER_CONFIG", &config_path)
-            .env("AGENT_BROWSER_SESSION", &scope)
-            .env("AGENT_BROWSER_NAMESPACE", &scope)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -4878,5 +5030,246 @@ mod tests {
         assert_eq!(batch_parsed.as_array().unwrap().len(), 2);
         assert_eq!(batch_parsed[0]["id"], 4);
         assert_eq!(batch_parsed[1]["id"], 5);
+    }
+
+    #[test]
+    fn agent_browser_session_env_isolates_namespace_and_uses_short_unix_session() {
+        let scope = super::agent_browser_scope("cc469b2c-f1b2-4397-8eb2-21847984b6c7");
+        let mut command = std::process::Command::new("agent-browser");
+        super::configure_agent_browser_session_env(&mut command, &scope);
+        let envs = command
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(envs.get("AGENT_BROWSER_NAMESPACE"), Some(&scope.as_str()));
+        #[cfg(not(windows))]
+        assert_eq!(
+            envs.get("AGENT_BROWSER_SESSION"),
+            Some(&super::AGENT_BROWSER_UNIX_SESSION)
+        );
+        #[cfg(windows)]
+        assert_eq!(envs.get("AGENT_BROWSER_SESSION"), Some(&scope.as_str()));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_socket_dir_keeps_host_socket_path_within_macos_limit() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = super::agent_browser_socket_dir().expect("host browser socket dir");
+        let scope = super::agent_browser_scope("cc469b2c-f1b2-4397-8eb2-21847984b6c7");
+        let session = super::agent_browser_session_name(&scope);
+        let bytes = super::unix_socket_path_bytes(&dir, &scope, session);
+        assert!(
+            bytes <= super::UNIX_SOCKET_PATH_MAX_BYTES,
+            "socket path under {} is {bytes} bytes (max {})",
+            dir.display(),
+            super::UNIX_SOCKET_PATH_MAX_BYTES
+        );
+        let metadata = std::fs::symlink_metadata(&dir).expect("socket dir metadata");
+        assert!(!metadata.file_type().is_symlink());
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_socket_dir_prefers_xdg_then_private_temp_and_falls_back_when_overlong() {
+        use std::{
+            os::unix::fs::MetadataExt,
+            path::{Path, PathBuf},
+        };
+
+        let uid = unsafe { libc::geteuid() };
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = PathBuf::from("/tmp").join(format!("lmt-{short_id}"));
+        let xdg = base.join("x");
+        // Pad to 48 bytes to mirror macOS /var/folders/xx/<30 chars>/T.
+        let mut mac_like_tmp = base.join("t");
+        let cur_len = mac_like_tmp.as_os_str().len();
+        if cur_len < 48 {
+            let pad = "a".repeat(48 - cur_len - 1);
+            mac_like_tmp = mac_like_tmp.join(pad);
+        }
+        let overlong_tmp = base.join("o".repeat(60));
+        let fallback_root = base.join("f");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&mac_like_tmp).unwrap();
+        std::fs::create_dir_all(&overlong_tmp).unwrap();
+        std::fs::create_dir_all(&fallback_root).unwrap();
+
+        let from_xdg = super::resolve_agent_browser_socket_dir_with(
+            Some(&xdg),
+            &mac_like_tmp,
+            &fallback_root,
+            uid,
+        )
+        .expect("XDG_RUNTIME_DIR candidate");
+        assert_eq!(from_xdg, xdg.join("lm-ab"));
+        assert_eq!(
+            std::fs::symlink_metadata(&from_xdg).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        let from_mac_tmp = super::resolve_agent_browser_socket_dir_with(
+            None,
+            &mac_like_tmp,
+            &fallback_root,
+            uid,
+        )
+        .expect("macOS-sized TMPDIR candidate");
+        assert_eq!(from_mac_tmp, mac_like_tmp.join("lm-ab"));
+        assert!(
+            super::unix_socket_path_bytes(
+                &from_mac_tmp,
+                super::UNIX_SCOPE_SAMPLE,
+                super::AGENT_BROWSER_UNIX_SESSION,
+            ) <= super::UNIX_SOCKET_PATH_MAX_BYTES
+        );
+
+        let from_overlong = super::resolve_agent_browser_socket_dir_with(
+            None,
+            &overlong_tmp,
+            &fallback_root,
+            uid,
+        )
+        .expect("overlong TMPDIR fallback");
+        assert_eq!(from_overlong, fallback_root.join(format!("lm-{uid}")));
+        assert!(
+            super::unix_socket_path_bytes(
+                &from_overlong,
+                super::UNIX_SCOPE_SAMPLE,
+                super::AGENT_BROWSER_UNIX_SESSION,
+            ) <= super::UNIX_SOCKET_PATH_MAX_BYTES
+        );
+
+        let from_shared_tmp = super::resolve_agent_browser_socket_dir_with(
+            None,
+            Path::new("/tmp"),
+            &fallback_root,
+            uid,
+        )
+        .expect("shared /tmp skips lm-ab and uses per-uid fallback");
+        assert_eq!(from_shared_tmp, fallback_root.join(format!("lm-{uid}")));
+
+        let from_relative_env = super::resolve_agent_browser_socket_dir_with(
+            Some(Path::new("rel-xdg")),
+            Path::new("rel-tmp"),
+            &fallback_root,
+            uid,
+        )
+        .expect("relative XDG_RUNTIME_DIR and TMPDIR must be ignored");
+        assert_eq!(from_relative_env, fallback_root.join(format!("lm-{uid}")));
+        assert!(!Path::new("rel-xdg").exists());
+        assert!(!Path::new("rel-tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_socket_dir_rejects_symlink_and_tightens_loose_permissions() {
+        use std::{
+            os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+            path::{Path, PathBuf},
+        };
+
+        let uid = unsafe { libc::geteuid() };
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = PathBuf::from("/tmp").join(format!("lms-{short_id}"));
+        let target = base.join("target");
+        let link = base.join(format!("lm-{uid}"));
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let symlink_err = super::ensure_private_socket_dir(&link, uid)
+            .expect_err("symlink socket dir must be rejected");
+        assert!(symlink_err.contains("软链接"), "unexpected error: {symlink_err}");
+        assert_eq!(
+            std::fs::symlink_metadata(&target).unwrap().mode() & 0o777,
+            0o755,
+            "rejecting a symlink must not modify its target permissions"
+        );
+
+        let resolve_err = super::resolve_agent_browser_socket_dir_with(
+            None,
+            Path::new("/tmp"),
+            &base,
+            uid,
+        )
+        .expect_err("resolver must not accept symlinked fallback");
+        assert!(resolve_err.contains("软链接"), "unexpected error: {resolve_err}");
+
+        let dangling_target = base.join("missing-target");
+        let dangling_link = base.join("dangling-link");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        let dangling_err = super::ensure_private_socket_dir(&dangling_link, uid)
+            .expect_err("dangling symlink must be rejected");
+        assert!(
+            dangling_err.contains("软链接"),
+            "unexpected error: {dangling_err}"
+        );
+        assert!(
+            !dangling_target.exists(),
+            "rejecting a dangling symlink must not create its target"
+        );
+
+        let regular_file_root = base.join("file-root");
+        std::fs::create_dir_all(&regular_file_root).unwrap();
+        let regular_file = regular_file_root.join(format!("lm-{uid}"));
+        std::fs::write(&regular_file, b"not a directory").unwrap();
+        let file_err = super::ensure_private_socket_dir(&regular_file, uid)
+            .expect_err("regular file must be rejected");
+        assert!(file_err.contains("不是目录"), "unexpected error: {file_err}");
+        let resolve_file_err = super::resolve_agent_browser_socket_dir_with(
+            None,
+            Path::new("/tmp"),
+            &regular_file_root,
+            uid,
+        )
+        .expect_err("resolver must reject regular file fallback");
+        assert!(
+            resolve_file_err.contains("不是目录"),
+            "unexpected error: {resolve_file_err}"
+        );
+
+        let other_uid = uid.wrapping_add(1);
+        let owner_root = base.join("owner-root");
+        let wrong_owner_dir = owner_root.join(format!("lm-{other_uid}"));
+        std::fs::create_dir_all(&wrong_owner_dir).unwrap();
+        std::fs::set_permissions(&wrong_owner_dir, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let owner_err = super::ensure_private_socket_dir(&wrong_owner_dir, other_uid)
+            .expect_err("directory owned by another uid must be rejected");
+        assert!(owner_err.contains("属主"), "unexpected error: {owner_err}");
+        let resolve_owner_err = super::resolve_agent_browser_socket_dir_with(
+            None,
+            Path::new("/tmp"),
+            &owner_root,
+            other_uid,
+        )
+        .expect_err("resolver must reject wrong-owner fallback");
+        assert!(
+            resolve_owner_err.contains("属主"),
+            "unexpected error: {resolve_owner_err}"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&wrong_owner_dir).unwrap().mode() & 0o777,
+            0o755,
+            "rejecting a wrong-owner directory must not modify its permissions"
+        );
+
+        let loose = base.join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::ensure_private_socket_dir(&loose, uid).expect("loose dir should be tightened");
+        assert_eq!(
+            std::fs::symlink_metadata(&loose).unwrap().mode() & 0o777,
+            0o700
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
