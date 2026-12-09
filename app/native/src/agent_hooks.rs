@@ -2786,8 +2786,6 @@ mod tests {
         );
 
         let mut sandbox_probe = Command::new("codex.cmd");
-        sandbox_probe.args(["--config", "features.network_proxy=true"]);
-        sandbox_probe.args(["--config", "network_proxy.domains.\"127.0.0.1\"=\"allow\""]);
         sandbox_probe.args(["sandbox", executable.to_str().unwrap(), "hook"]);
         let mut sandbox_probe = sandbox_probe
             .env("LUNA_MUX_HOOK_ENDPOINT", &endpoint)
@@ -2827,8 +2825,6 @@ mod tests {
         ] {
             command.args(["--config", &format!("hooks.{event}={handler}")]);
         }
-        command.args(["--config", "features.network_proxy=true"]);
-        command.args(["--config", "network_proxy.domains.\"127.0.0.1\"=\"allow\""]);
         let output = command
             .args([
                 "exec",

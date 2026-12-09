@@ -2076,7 +2076,6 @@ mod managed_agent_launch_tests {
         assert!(!command.contains("LUNA_MUX_HOOK_AUTHORIZATION"));
         assert!(!command.contains("lmxh_"));
         assert!(!command.contains("lmx_"));
-        assert!(command.contains("features.network_proxy=true"));
         assert!(command.contains("127.0.0.1"));
         assert!(!command.contains("mcp_servers.chrome_devtools.command"));
         assert!(!command.contains("mcp_servers.chrome_devtools.args"));

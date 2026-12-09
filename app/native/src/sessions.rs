@@ -1,5 +1,7 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    future::Future,
     io,
     pin::Pin,
     sync::{
@@ -13,9 +15,11 @@ use anyhow::{Context, anyhow};
 use async_recursion::async_recursion;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use russh::{
-    ChannelMsg, ChannelOpenFailure, Disconnect,
+    AlgorithmKind, ChannelMsg, ChannelOpenFailure, Disconnect, Preferred, cipher,
     client::{self, ChannelOpenHandle},
+    kex,
     keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, agent::AgentIdentity},
+    mac,
 };
 use russh_sftp::{
     client::SftpSession,
@@ -36,6 +40,103 @@ pub type SessionEventObserver = Arc<dyn Fn(AppEvent) + Send + Sync>;
 trait AsyncTransport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncTransport for T {}
 type Transport = Pin<Box<dyn AsyncTransport>>;
+
+#[derive(Clone, Copy)]
+enum SessionTransport<'a> {
+    Direct,
+    Jump(&'a Mutex<Option<client::Handle<ClientHandler>>>),
+}
+
+fn preferred_algorithms(legacy_compat: bool) -> Preferred {
+    if !legacy_compat {
+        return Preferred::DEFAULT;
+    }
+    let mut kex = Preferred::DEFAULT.kex.to_vec();
+    kex.extend([kex::DH_GEX_SHA1, kex::DH_G14_SHA1, kex::DH_G1_SHA1]);
+    let mut cipher = Preferred::DEFAULT.cipher.to_vec();
+    cipher.extend([
+        cipher::AES_256_CBC,
+        cipher::AES_192_CBC,
+        cipher::AES_128_CBC,
+    ]);
+    let mut mac = Preferred::DEFAULT.mac.to_vec();
+    mac.extend([mac::HMAC_SHA1_ETM, mac::HMAC_SHA1]);
+    Preferred {
+        kex: Cow::Owned(kex),
+        cipher: Cow::Owned(cipher),
+        mac: Cow::Owned(mac),
+        ..Preferred::DEFAULT
+    }
+}
+
+fn needs_legacy_algorithms(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<russh::Error>() {
+        Some(russh::Error::NoCommonAlgo { kind, .. }) => matches!(
+            kind,
+            AlgorithmKind::Kex | AlgorithmKind::Cipher | AlgorithmKind::Mac
+        ),
+        _ => false,
+    }
+}
+
+async fn connect_with_legacy_fallback<'a, F, H>(
+    mut connect: F,
+) -> anyhow::Result<client::Handle<H>>
+where
+    H: client::Handler<Error = anyhow::Error> + Send + 'static,
+    F: FnMut(
+        bool,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<client::Handle<H>>> + Send + 'a>>,
+{
+    let mut legacy_compat = false;
+    loop {
+        match connect(legacy_compat).await {
+            Ok(handle) => return Ok(handle),
+            Err(error) if !legacy_compat && needs_legacy_algorithms(&error) => {
+                legacy_compat = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn open_transport(
+    bookmark: &Bookmark,
+    transport: &SessionTransport<'_>,
+) -> anyhow::Result<Transport> {
+    match transport {
+        SessionTransport::Direct => {
+            let stream = tokio::time::timeout(
+                Duration::from_secs(20),
+                TcpStream::connect((bookmark.host.as_str(), bookmark.port)),
+            )
+            .await
+            .map_err(|_| anyhow!("连接超时"))??;
+            let _ = stream.set_nodelay(true);
+            Ok(Box::pin(stream))
+        }
+        SessionTransport::Jump(jump_handle) => {
+            let jump = jump_handle
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| anyhow!("跳板机连接已关闭"))?;
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                jump.channel_open_direct_tcpip(
+                    bookmark.host.clone(),
+                    bookmark.port as u32,
+                    "127.0.0.1",
+                    0,
+                ),
+            )
+            .await;
+            *jump_handle.lock().await = Some(jump);
+            let channel = result.map_err(|_| anyhow!("跳板机通道打开超时"))??;
+            Ok(Box::pin(channel.into_stream()))
+        }
+    }
+}
 
 const REMOTE_EXEC_TIMEOUT: Duration = Duration::from_secs(12);
 const REMOTE_EXEC_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
@@ -621,14 +722,14 @@ impl SessionManager {
         {
             return Err(anyhow!("当前仅支持单级跳板机"));
         }
-        let transport: Transport = if let Some(jump) = jump_bookmark {
+        if let Some(jump) = jump_bookmark.as_ref() {
             let jump_credential = input
                 .jump_credential
                 .clone()
                 .or_else(|| self.db.get_credential(&jump.id));
             let mut jump_handle = tokio::time::timeout(
                 Duration::from_secs(20),
-                self.open_connection(&active.summary().id, &jump, None),
+                self.open_connection(&active.summary().id, &jump, SessionTransport::Direct),
             )
             .await
             .map_err(|_| anyhow!("跳板机连接超时"))?
@@ -639,7 +740,7 @@ impl SessionManager {
                     .await;
                 return Ok(());
             }
-            self.authenticate(&mut jump_handle, &jump, jump_credential.as_deref())
+            self.authenticate(&mut jump_handle, jump, jump_credential.as_deref())
                 .await
                 .context("跳板机认证失败")?;
             if active.closing.load(Ordering::Acquire) {
@@ -655,20 +756,6 @@ impl SessionManager {
                         .map_err(|error| anyhow!(error))?;
                 }
             }
-            let channel = jump_handle
-                .channel_open_direct_tcpip(
-                    active.bookmark.host.clone(),
-                    active.bookmark.port as u32,
-                    "127.0.0.1",
-                    0,
-                )
-                .await?;
-            if active.closing.load(Ordering::Acquire) {
-                let _ = jump_handle
-                    .disconnect(Disconnect::ByApplication, "", "English")
-                    .await;
-                return Ok(());
-            }
             *active.jump_handle.lock().await = Some(jump_handle);
             if active.closing.load(Ordering::Acquire) {
                 if let Some(jump) = active.jump_handle.lock().await.take() {
@@ -678,20 +765,7 @@ impl SessionManager {
                 }
                 return Ok(());
             }
-            Box::pin(channel.into_stream())
-        } else {
-            let stream = tokio::time::timeout(
-                Duration::from_secs(20),
-                tokio::net::TcpStream::connect((
-                    active.bookmark.host.as_str(),
-                    active.bookmark.port,
-                )),
-            )
-            .await
-            .map_err(|_| anyhow!("连接超时"))??;
-            stream.set_nodelay(true)?;
-            Box::pin(stream)
-        };
+        }
         if active.closing.load(Ordering::Acquire) {
             if let Some(jump) = active.jump_handle.lock().await.take() {
                 let _ = jump
@@ -704,8 +778,13 @@ impl SessionManager {
             .credential
             .clone()
             .or_else(|| self.db.get_credential(&active.bookmark.id));
+        let transport = if jump_bookmark.is_some() {
+            SessionTransport::Jump(&active.jump_handle)
+        } else {
+            SessionTransport::Direct
+        };
         let mut handle = self
-            .open_connection(&active.summary().id, &active.bookmark, Some(transport))
+            .open_connection(&active.summary().id, &active.bookmark, transport)
             .await?;
         if active.closing.load(Ordering::Acquire) {
             let _ = handle
@@ -797,7 +876,24 @@ impl SessionManager {
         &self,
         session_id: &str,
         bookmark: &Bookmark,
-        stream: Option<Transport>,
+        transport: SessionTransport<'_>,
+    ) -> anyhow::Result<client::Handle<ClientHandler>> {
+        connect_with_legacy_fallback(|legacy_compat| {
+            Box::pin(async move {
+                let stream = open_transport(bookmark, &transport).await?;
+                self.connect_once(session_id, bookmark, legacy_compat, stream)
+                    .await
+            })
+        })
+        .await
+    }
+
+    async fn connect_once(
+        &self,
+        session_id: &str,
+        bookmark: &Bookmark,
+        legacy_compat: bool,
+        stream: Transport,
     ) -> anyhow::Result<client::Handle<ClientHandler>> {
         let keepalive_interval = bookmark
             .keepalive_enabled
@@ -811,6 +907,7 @@ impl SessionManager {
             keepalive_interval,
             keepalive_max: bookmark.keepalive_count_max as usize,
             nodelay: true,
+            preferred: preferred_algorithms(legacy_compat),
             ..Default::default()
         };
         let handler = ClientHandler {
@@ -821,17 +918,7 @@ impl SessionManager {
             decisions: self.decisions.clone(),
             forwarded_routes: self.forwarded_routes.clone(),
         };
-        match stream {
-            Some(stream) => client::connect_stream(Arc::new(config), stream, handler).await,
-            None => {
-                client::connect(
-                    Arc::new(config),
-                    (bookmark.host.as_str(), bookmark.port),
-                    handler,
-                )
-                .await
-            }
-        }
+        client::connect_stream(Arc::new(config), stream, handler).await
     }
 
     async fn authenticate(
@@ -2371,6 +2458,7 @@ mod ssh_compatibility_tests {
         client::SftpSession,
         protocol::{Attrs, Data, FileAttributes, Handle, OpenFlags, Status, StatusCode, Version},
     };
+    use std::borrow::Cow;
     use tokio::io::AsyncWriteExt;
 
     #[derive(Default)]
@@ -2666,6 +2754,102 @@ mod ssh_compatibility_tests {
         })
         .await
         .expect("local SSH compatibility test timed out");
+    }
+
+    #[tokio::test]
+    async fn legacy_mac_negotiation_uses_compatibility_algorithms() {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server_config = Arc::new(server::Config {
+                auth_rejection_time: Duration::ZERO,
+                auth_rejection_time_initial: Some(Duration::ZERO),
+                keys: vec![generate_private_key()],
+                preferred: russh::Preferred {
+                    cipher: Cow::Owned(vec![russh::cipher::AES_128_CTR]),
+                    mac: Cow::Owned(vec![russh::mac::HMAC_SHA1]),
+                    ..russh::Preferred::DEFAULT
+                },
+                ..Default::default()
+            });
+            let server_task = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let _ =
+                        server::run_stream(server_config.clone(), stream, TestSshServer::default())
+                            .await;
+                }
+            });
+
+            let error = match client::connect(
+                Arc::new(client::Config {
+                    inactivity_timeout: Some(Duration::from_secs(5)),
+                    ..Default::default()
+                }),
+                address,
+                TestSshClient,
+            )
+            .await
+            {
+                Ok(_) => panic!("default MAC list unexpectedly matched the legacy server"),
+                Err(error) => error,
+            };
+            assert!(super::needs_legacy_algorithms(&error));
+
+            let fallback = super::connect_with_legacy_fallback(|legacy_compat| {
+                Box::pin(async move {
+                    client::connect(
+                        Arc::new(client::Config {
+                            inactivity_timeout: Some(Duration::from_secs(5)),
+                            preferred: super::preferred_algorithms(legacy_compat),
+                            ..Default::default()
+                        }),
+                        address,
+                        TestSshClient,
+                    )
+                    .await
+                })
+            })
+            .await
+            .expect("compatibility MAC list should match the legacy server");
+            fallback
+                .disconnect(Disconnect::ByApplication, "", "")
+                .await
+                .unwrap();
+            server_task.await.unwrap();
+        })
+        .await
+        .expect("legacy SSH compatibility test timed out");
+    }
+
+    #[test]
+    fn legacy_algorithm_fallback_only_covers_negotiated_algorithm_kinds() {
+        let error = |kind| {
+            anyhow::Error::new(russh::Error::NoCommonAlgo {
+                kind,
+                ours: Vec::new(),
+                theirs: Vec::new(),
+            })
+        };
+
+        assert!(super::needs_legacy_algorithms(&error(
+            russh::AlgorithmKind::Kex
+        )));
+        assert!(super::needs_legacy_algorithms(&error(
+            russh::AlgorithmKind::Cipher
+        )));
+        assert!(super::needs_legacy_algorithms(&error(
+            russh::AlgorithmKind::Mac
+        )));
+        assert!(!super::needs_legacy_algorithms(&error(
+            russh::AlgorithmKind::Key
+        )));
+        assert!(!super::needs_legacy_algorithms(&error(
+            russh::AlgorithmKind::Compression
+        )));
+        assert!(!super::needs_legacy_algorithms(&anyhow::anyhow!(
+            "unrelated error"
+        )));
     }
 }
 

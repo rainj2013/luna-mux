@@ -146,8 +146,6 @@ fn install_with_paths(
     let endpoint = mcp_endpoint.unwrap_or("http://127.0.0.1:0/mcp");
     args.extend([
         "features.hooks=true".into(),
-        "features.network_proxy=true".into(),
-        "network_proxy.domains.\"127.0.0.1\"=\"allow\"".into(),
         format!("mcp_servers.luna_mux.url={}", toml_string(endpoint)),
         format!(
             "mcp_servers.luna_mux.bearer_token_env_var={}",
@@ -383,10 +381,7 @@ pub fn managed_command(
 ) -> Result<String, String> {
     let mut command = command.trim().to_string();
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut overrides = vec![
-        "features.network_proxy=true".to_string(),
-        "network_proxy.domains.\"127.0.0.1\"=\"allow\"".to_string(),
-    ];
+    let mut overrides = Vec::new();
     if target_id.starts_with("local:wsl:") {
         let proxy = hook_executable_for_target(&executable, target_id)?;
         overrides.extend([
